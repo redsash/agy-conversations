@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Icons from './Icons.svelte';
   import { contextPct, fmtBytes, fmtDate, fmtTokens, fmtUsd } from './format';
+  import { renderMarkdown } from './markdown';
   import type {
     ConversationDetail,
     ConversationStatus,
@@ -64,6 +66,7 @@
     'archived'
   ];
   const EDGE_KINDS: EdgeKind[] = ['handoff', 'branch', 'relates', 'blocks', 'spawned', 'supersedes'];
+  const TRUNCATE_STORAGE_KEY = 'agy-conv-truncate-cards';
 
   let newNextText = $state('');
   let newTagText = $state('');
@@ -78,7 +81,25 @@
   let linkKind = $state<EdgeKind>('relates');
   let linkLabel = $state('');
   let showTranscript = $state(false);
+  let truncateCards = $state(false);
   let lastLoadedId = $state('');
+
+  onMount(() => {
+    try {
+      truncateCards = localStorage.getItem(TRUNCATE_STORAGE_KEY) === 'true';
+    } catch {
+      truncateCards = false;
+    }
+  });
+
+  function toggleTruncateCards() {
+    truncateCards = !truncateCards;
+    try {
+      localStorage.setItem(TRUNCATE_STORAGE_KEY, String(truncateCards));
+    } catch {
+      // ignore storage restrictions
+    }
+  }
 
   $effect(() => {
     if (detail && detail.id !== lastLoadedId) {
@@ -203,6 +224,27 @@
       <p class="empty-hint">Use click or <kbd>j</kbd>/<kbd>k</kbd> to inspect context, next steps, and links.</p>
     </div>
   {:else}
+    {#snippet turnControls()}
+      <button
+        type="button"
+        class={['btn', 'btn-sm', showTranscript && 'is-active']}
+        aria-pressed={showTranscript}
+        onclick={() => (showTranscript = !showTranscript)}
+      >
+        <Icons name="list" size={12} />
+        {showTranscript ? 'Hide turns' : `Show turns (${detail.recent_turns.length})`}
+      </button>
+      <button
+        type="button"
+        class={['btn', 'btn-sm', truncateCards && 'is-active']}
+        aria-pressed={truncateCards}
+        title={truncateCards ? 'Show full turn cards' : 'Truncate long turn cards'}
+        onclick={toggleTruncateCards}
+      >
+        Truncate
+      </button>
+    {/snippet}
+
     <header class="inspector-header">
       <div class="header-top">
         <div class="id-row">
@@ -219,14 +261,19 @@
             <span class="origin-pill">{origin}</span>
           {/each}
         </div>
-        <button
-          type="button"
-          class="btn btn-ghost btn-icon btn-sm"
-          aria-label="Close inspector"
-          onclick={onClose}
-        >
-          <Icons name="x" size={14} />
-        </button>
+        <div class="header-actions">
+          {#if detail.recent_turns.length > 0}
+            {@render turnControls()}
+          {/if}
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon btn-sm"
+            aria-label="Close inspector"
+            onclick={onClose}
+          >
+            <Icons name="x" size={14} />
+          </button>
+        </div>
       </div>
 
       <h2 class="conv-title">{detail.title}</h2>
@@ -470,19 +517,22 @@
         {/if}
 
         {#if detail.recent_turns.length > 0}
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm toggle-turns"
-            onclick={() => (showTranscript = !showTranscript)}
-          >
-            {showTranscript ? 'Hide recent turns' : `Show recent turns (${detail.recent_turns.length})`}
-          </button>
+          <div class="turns-controls">
+            {@render turnControls()}
+          </div>
           {#if showTranscript}
             <div class="turns-list">
               {#each detail.recent_turns as turn, idx (idx)}
                 <div class="turn-item {turn.role}">
-                  <span class="turn-role">{turn.role === 'user' ? 'User' : 'Agent'}</span>
-                  <p class="turn-text">{turn.text}</p>
+                  <div class="turn-head">
+                    <span class="turn-role">{turn.role === 'user' ? 'User' : 'Agent'}</span>
+                    {#if turn.created_at}
+                      <span class="turn-time tabular">{fmtDate(turn.created_at)}</span>
+                    {/if}
+                  </div>
+                  <div class={['turn-markdown', truncateCards && 'is-truncated']}>
+                    {@html renderMarkdown(turn.text)}
+                  </div>
                 </div>
               {/each}
             </div>
@@ -867,6 +917,26 @@
     gap: 8px;
   }
 
+  .header-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .btn.is-active {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    color: var(--accent-text);
+  }
+
+  .btn.is-active:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 60%, transparent);
+  }
+
   .id-row {
     display: flex;
     align-items: center;
@@ -1147,22 +1217,47 @@
     color: var(--text-secondary);
   }
 
-  .toggle-turns {
-    margin-top: 8px;
+  .turns-controls {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 10px;
   }
 
   .turns-list {
-    margin-top: 8px;
+    margin-top: 10px;
     display: flex;
     flex-direction: column;
-    gap: 8px;
+    gap: 10px;
   }
 
   .turn-item {
-    padding: 8px 10px;
-    border-radius: var(--radius-md);
+    padding: 9px 12px;
+    border-radius: 12px 12px 12px 3px;
     background: var(--bg);
     border: 1px solid var(--border);
+    min-width: 0;
+    max-width: 92%;
+    width: fit-content;
+    text-align: left;
+    align-self: flex-start;
+  }
+
+  .turn-item.user {
+    align-self: flex-end;
+    max-width: 86%;
+    background: color-mix(in srgb, var(--accent) 11%, var(--bg));
+    border-color: color-mix(in srgb, var(--accent) 32%, var(--border));
+    border-radius: 12px 12px 3px 12px;
+  }
+
+  .turn-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 4px;
   }
 
   .turn-role {
@@ -1176,12 +1271,187 @@
     color: var(--accent-text);
   }
 
-  .turn-text {
-    margin: 3px 0 0;
-    font-size: 12px;
-    color: var(--text-secondary);
-    white-space: pre-wrap;
+  .turn-time {
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .turn-markdown {
+    font-size: 12.5px;
+    line-height: 1.5;
+    color: var(--text);
+    min-width: 0;
+    max-width: 100%;
     word-break: break-word;
+    overflow-wrap: anywhere;
+  }
+
+  .turn-markdown.is-truncated {
+    max-height: 150px;
+    overflow: hidden;
+    mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 72%, transparent 100%);
+  }
+
+  .turn-markdown :global(> :first-child) {
+    margin-top: 0;
+  }
+
+  .turn-markdown :global(> :last-child) {
+    margin-bottom: 0;
+  }
+
+  .turn-markdown :global(p) {
+    margin: 0 0 8px;
+  }
+
+  .turn-markdown :global(h1),
+  .turn-markdown :global(h2),
+  .turn-markdown :global(h3),
+  .turn-markdown :global(h4),
+  .turn-markdown :global(h5),
+  .turn-markdown :global(h6) {
+    margin: 10px 0 5px;
+    font-weight: 600;
+    line-height: 1.3;
+    color: var(--text);
+  }
+
+  .turn-markdown :global(h1) { font-size: 14.5px; }
+  .turn-markdown :global(h2) { font-size: 13.5px; }
+  .turn-markdown :global(h3) { font-size: 12.5px; }
+  .turn-markdown :global(h4),
+  .turn-markdown :global(h5),
+  .turn-markdown :global(h6) { font-size: 12px; color: var(--text-secondary); }
+
+  .turn-markdown :global(ul),
+  .turn-markdown :global(ol) {
+    margin: 4px 0 8px;
+    padding-left: 18px;
+  }
+
+  .turn-markdown :global(li) {
+    margin: 2px 0;
+  }
+
+  .turn-markdown :global(li > ul),
+  .turn-markdown :global(li > ol) {
+    margin: 2px 0 2px;
+  }
+
+  .turn-markdown :global(li.md-task) {
+    list-style: none;
+    margin-left: -16px;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .turn-markdown :global(.md-check) {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 13px;
+    height: 13px;
+    margin-top: 3px;
+    border-radius: 3px;
+    border: 1.5px solid var(--border-strong);
+    font-size: 9px;
+    line-height: 1;
+    flex-shrink: 0;
+    color: var(--accent-contrast);
+  }
+
+  .turn-markdown :global(.md-check.checked) {
+    background: var(--st-active);
+    border-color: var(--st-active);
+  }
+
+  .turn-markdown :global(strong) {
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .turn-markdown :global(code) {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    padding: 1px 4px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-raised);
+    border: 1px solid var(--border);
+  }
+
+  .turn-markdown :global(pre) {
+    margin: 6px 0 8px;
+    padding: 8px 10px;
+    border-radius: var(--radius-md);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    overflow-x: auto;
+    max-width: 100%;
+  }
+
+  .turn-markdown :global(pre code) {
+    display: block;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    white-space: pre;
+    word-break: normal;
+    overflow-wrap: normal;
+    line-height: 1.45;
+  }
+
+  .turn-markdown :global(blockquote) {
+    margin: 6px 0 8px;
+    padding: 4px 10px;
+    border-left: 3px solid var(--border-strong);
+    color: var(--text-secondary);
+    background: var(--surface);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  }
+
+  .turn-markdown :global(hr) {
+    border: 0;
+    border-top: 1px solid var(--border);
+    margin: 10px 0;
+  }
+
+  .turn-markdown :global(a) {
+    color: var(--accent-text);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .turn-markdown :global(.md-file-ref) {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--accent-text);
+    background: var(--accent-soft);
+    padding: 0 4px;
+    border-radius: var(--radius-sm);
+    cursor: default;
+  }
+
+  .turn-markdown :global(table) {
+    display: block;
+    width: 100%;
+    overflow-x: auto;
+    border-collapse: collapse;
+    margin: 6px 0 8px;
+    font-size: 11.5px;
+  }
+
+  .turn-markdown :global(th),
+  .turn-markdown :global(td) {
+    border: 1px solid var(--border);
+    padding: 4px 8px;
+    text-align: left;
+  }
+
+  .turn-markdown :global(th) {
+    background: var(--surface-raised);
+    font-weight: 600;
   }
 
   .next-list {

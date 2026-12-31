@@ -423,6 +423,7 @@
             {selectedId}
             {searchQuery}
             engLogAvailable={overview.stats.eng_log_available}
+            compact={Boolean(selectedId)}
             onSelect={selectConversation}
           />
         {:else if tab === 'graph'}
@@ -643,7 +644,7 @@
   }
 
   .workspace.with-inspector {
-    grid-template-columns: minmax(0, 1fr) clamp(480px, 35vw, 560px);
+    grid-template-columns: minmax(240px, 1fr) minmax(0, 3fr);
   }
 
   .main-pane,
@@ -682,7 +683,7 @@
     box-shadow: var(--shadow-overlay);
   }
 
-  @media (max-width: 1080px) {
+  @media (max-width: 900px) {
     .cost-summary {
       display: none;
     }

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime
+import importlib.machinery
+import importlib.util
 import json
 import os
 import socket
@@ -16,6 +18,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "bin" / "agy-conversations"
@@ -330,6 +333,52 @@ class TestAgyConversations(unittest.TestCase):
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 for conv_id in (self.id_a, self.id_b, self.id_c):
                     self.assertIn(conv_id, proc.stdout)
+
+    def test_recent_turns_preserve_multiline_markdown(self) -> None:
+        proc = run_cli(["show", "aaaa1111", "--json"], self.env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        show = json.loads(proc.stdout)
+        assistant_turns = [t for t in show["recent_turns"] if t["role"] == "assistant"]
+        self.assertTrue(assistant_turns)
+        text = assistant_turns[0]["text"]
+        self.assertIn("\n\n- [ ] Add integration test for CLI\n", text)
+        self.assertIn("Would you like me to benchmark caching next?", text)
+
+    def test_detail_returns_all_untruncated_turns(self) -> None:
+        conv_id = "ffff6666-0000-0000-0000-000000000006"
+        conn = sqlite3.connect(str(self.cli_dir / "conversation_summaries.db"))
+        conn.execute(
+            "INSERT INTO conversation_summaries (conversation_id, title, step_count, last_modified_time, workspace_uris) VALUES (?, ?, ?, ?, ?)",
+            (conv_id, "Long Transcript", 10, iso_hours_ago(0.5), json.dumps([self.ws_alpha.as_uri()])),
+        )
+        conn.commit()
+        conn.close()
+
+        records: list[dict[str, Any]] = []
+        for idx in range(5):
+            records.append({
+                "type": "USER_INPUT",
+                "source": "USER_EXPLICIT",
+                "created_at": iso_hours_ago(1.0 - idx * 0.1),
+                "content": f"<USER_REQUEST>\nUser message {idx}\n</USER_REQUEST>",
+            })
+            body = f"Assistant message {idx}\n"
+            if idx == 2:
+                body += ("Paragraph line.\n" * 400) + "END_SENTINEL_MARKER"
+            records.append({
+                "type": "PLANNER_RESPONSE",
+                "source": "MODEL",
+                "created_at": iso_hours_ago(0.95 - idx * 0.1),
+                "content": body,
+            })
+        write_transcript(self.cli_dir, conv_id, records)
+
+        proc = run_cli(["show", conv_id, "--json"], self.env)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        show = json.loads(proc.stdout)
+        self.assertEqual(len(show["recent_turns"]), 10)
+        self.assertGreater(len(show["recent_turns"][5]["text"]), 5000)
+        self.assertIn("END_SENTINEL_MARKER", show["recent_turns"][5]["text"])
 
     def test_graph_auto_edges_and_formats(self) -> None:
         proc = run_cli(["graph", "--json"], self.env)
@@ -782,6 +831,110 @@ class TestAgyConversations(unittest.TestCase):
                 proc.stdout.close()
             if proc.stderr:
                 proc.stderr.close()
+
+    def test_ui_auto_build_staleness_and_serve_removed(self) -> None:
+        # `serve` subcommand should be removed; `ui --help` should document --no-build
+        serve_res = run_cli(["serve", "--no-open"], self.env)
+        self.assertNotEqual(serve_res.returncode, 0)
+
+        help_res = run_cli(["ui", "--help"], self.env)
+        self.assertEqual(help_res.returncode, 0, help_res.stderr)
+        self.assertIn("--no-build", help_res.stdout)
+
+        # Load CLI module to test freshness & auto-build helpers directly
+        loader = importlib.machinery.SourceFileLoader("agy_conversations_mod", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        ui_dir = self.root / "mock-ui"
+        src_dir = ui_dir / "src"
+        dist_dir = ui_dir / "dist"
+        src_dir.mkdir(parents=True)
+        (ui_dir / "package.json").write_text('{"name": "mock-ui"}\n', encoding="utf-8")
+        app_svelte = src_dir / "App.svelte"
+        app_svelte.write_text("<h1>v1</h1>\n", encoding="utf-8")
+
+        bin_dir = self.root / "mock-pnpm-bin"
+        bin_dir.mkdir()
+        pnpm_log = self.root / "mock_pnpm.log"
+        mock_pnpm = bin_dir / "pnpm"
+        mock_pnpm.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            f"log_path = Path({str(pnpm_log)!r})\n"
+            "args = sys.argv[1:]\n"
+            "with log_path.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps(args) + '\\n')\n"
+            "if 'build' in args:\n"
+            "    ui_root = Path(args[args.index('--dir') + 1])\n"
+            "    dist = ui_root / 'dist'\n"
+            "    dist.mkdir(parents=True, exist_ok=True)\n"
+            "    (dist / 'index.html').write_text('<!doctype html><title>built</title>', encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        mock_pnpm.chmod(0o755)
+
+        def read_pnpm_calls() -> list[list[str]]:
+            if not pnpm_log.is_file():
+                return []
+            return [json.loads(line) for line in pnpm_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+            # Missing dist triggers install + build and writes .build-hash
+            self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
+            calls = read_pnpm_calls()
+            self.assertEqual(len(calls), 2)
+            self.assertIn("install", calls[0])
+            self.assertIn("build", calls[1])
+            hash_file = dist_dir / mod.UI_BUILD_HASH_FILENAME
+            self.assertTrue(hash_file.is_file())
+            hash_v1 = hash_file.read_text(encoding="utf-8").strip()
+
+            # Fresh dist skips rebuild
+            self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
+            self.assertEqual(len(read_pnpm_calls()), 2)
+
+            # Content change with older mtime is still detected as stale via hash
+            index_mtime = (dist_dir / "index.html").stat().st_mtime
+            app_svelte.write_text("<h1>v2</h1>\n", encoding="utf-8")
+            os.utime(app_svelte, (index_mtime - 600, index_mtime - 600))
+            state, _ = mod.check_ui_freshness(ui_dir, dist_dir)
+            self.assertEqual(state, "stale")
+            self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
+            self.assertEqual(len(read_pnpm_calls()), 4)
+            hash_v2 = hash_file.read_text(encoding="utf-8").strip()
+            self.assertNotEqual(hash_v1, hash_v2)
+
+            # Missing .build-hash fallback: newer index.html -> fresh (recreates .build-hash)
+            hash_file.unlink()
+            now_ts = time.time()
+            os.utime(app_svelte, (now_ts - 60, now_ts - 60))
+            os.utime(dist_dir / "index.html", (now_ts, now_ts))
+            self.assertEqual(mod.check_ui_freshness(ui_dir, dist_dir)[0], "fresh")
+            self.assertTrue(hash_file.is_file())
+            self.assertEqual(len(read_pnpm_calls()), 4)
+
+            # Missing .build-hash fallback: newer source -> stale (triggers rebuild)
+            hash_file.unlink()
+            os.utime(app_svelte, (now_ts + 60, now_ts + 60))
+            self.assertEqual(mod.check_ui_freshness(ui_dir, dist_dir)[0], "stale")
+            self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
+            self.assertEqual(len(read_pnpm_calls()), 6)
+
+            # skip_build=True skips rebuild even when dist is missing
+            (dist_dir / "index.html").unlink()
+            self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir, skip_build=True))
+            self.assertEqual(len(read_pnpm_calls()), 6)
+
+        # Missing pnpm on PATH: stale existing dist falls back gracefully; missing dist returns False
+        with mock.patch.object(mod.shutil, "which", return_value=None):
+            self.assertFalse(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
+            (dist_dir / "index.html").write_text("<!doctype html><title>old</title>", encoding="utf-8")
+            hash_file.write_text("outdated-hash\n", encoding="utf-8")
+            self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
 
 
 if __name__ == "__main__":

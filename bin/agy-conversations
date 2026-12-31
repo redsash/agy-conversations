@@ -36,7 +36,7 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 SCHEMA_VERSION = 1
-CACHE_VERSION = 2
+CACHE_VERSION = 3
 
 VALID_STATUSES = (
     "active",
@@ -197,11 +197,15 @@ def get_data_dirs(include_desktop: bool = True) -> list[tuple[str, Path]]:
     return dirs
 
 
+def get_ui_dir() -> Path:
+    return Path(__file__).resolve().parent.parent / "ui"
+
+
 def get_ui_dist_dir() -> Path:
     env = os.environ.get("AGY_CONVERSATIONS_UI_DIR")
     if env:
         return Path(env).expanduser()
-    return Path(__file__).resolve().parent.parent / "ui" / "dist"
+    return get_ui_dir() / "dist"
 
 
 def load_pricing() -> tuple[dict[str, tuple[float, float, float]], str]:
@@ -359,6 +363,20 @@ def truncate(text: str, width: int) -> str:
     if width == 1:
         return "…"
     return s[: width - 1] + "…"
+
+
+def truncate_multiline(text: str, limit: int) -> str:
+    s = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if limit <= 0:
+        return ""
+    if len(s) <= limit:
+        return s
+    if limit == 1:
+        return "…"
+    cut = s[: limit - 1].rstrip()
+    if cut.count("```") % 2 == 1:
+        return cut + "\n```\n…"
+    return cut + "…"
 
 
 def short_id(conv_id: str) -> str:
@@ -1276,7 +1294,7 @@ def parse_transcript_metrics(
                     recent_turns.append({
                         "role": "user",
                         "created_at": str(d.get("created_at") or ""),
-                        "text": truncate(cleaned, 600),
+                        "text": truncate_multiline(cleaned, 3000),
                     })
                 for m in AGY_REF_RE.finditer(raw_content):
                     ref_id = m.group(1).lower()
@@ -1304,7 +1322,7 @@ def parse_transcript_metrics(
                     recent_turns.append({
                         "role": "assistant",
                         "created_at": str(d.get("created_at") or ""),
-                        "text": truncate(content, 600),
+                        "text": truncate_multiline(content, 4000),
                     })
                     for m in CONVERSATION_URI_RE.finditer(content):
                         mid = m.group(1).lower()
@@ -1372,6 +1390,58 @@ def parse_transcript_metrics(
     }
     cache_dirty[0] = True
     return data
+
+
+def load_full_turns(transcript_path: str) -> list[dict[str, str]]:
+    if not transcript_path:
+        return []
+    p = Path(transcript_path)
+    if not p.is_file():
+        return []
+    turns: list[dict[str, str]] = []
+    try:
+        with open(p, "r", encoding="utf-8", errors="ignore") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                step_type = str(d.get("type") or "")
+                source = str(d.get("source") or "")
+                if step_type == "USER_INPUT" and source == "USER_EXPLICIT":
+                    cleaned = (
+                        clean_user_prompt(str(d.get("content") or ""))
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                        .strip()
+                    )
+                    if cleaned:
+                        turns.append({
+                            "role": "user",
+                            "created_at": str(d.get("created_at") or ""),
+                            "text": cleaned,
+                        })
+                elif step_type == "PLANNER_RESPONSE":
+                    content = (
+                        clean_assistant_text(str(d.get("content") or ""))
+                        .replace("\r\n", "\n")
+                        .replace("\r", "\n")
+                        .strip()
+                    )
+                    if content:
+                        turns.append({
+                            "role": "assistant",
+                            "created_at": str(d.get("created_at") or ""),
+                            "text": content,
+                        })
+    except OSError:
+        return []
+    return turns
 
 
 def _dir_size(root: Path) -> int:
@@ -2005,11 +2075,12 @@ def conv_summary_json(c: dict[str, Any]) -> dict[str, Any]:
 
 def conv_detail_json(c: dict[str, Any], edges: list[dict[str, Any]]) -> dict[str, Any]:
     out = conv_summary_json(c)
+    full_turns = load_full_turns(str(c.get("transcript_path") or ""))
     out.update({
         "first_user_prompt": c["first_user_prompt"],
         "last_user_prompt": c["last_user_prompt"],
         "last_assistant_reply": c["last_assistant_reply"],
-        "recent_turns": c["recent_turns"],
+        "recent_turns": full_turns if full_turns else c["recent_turns"],
         "incoming": [e for e in edges if e["to"] == c["id"]],
         "outgoing": [e for e in edges if e["from"] == c["id"]],
         "resume_command": build_resume_command(c),
@@ -4005,8 +4076,142 @@ def make_http_handler(dist_dir: Path) -> type[BaseHTTPRequestHandler]:
     return Handler
 
 
+UI_BUILD_HASH_FILENAME = ".build-hash"
+UI_CONFIG_FILES = (
+    "index.html",
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "svelte.config.js",
+    "tsconfig.json",
+    "vite.config.ts",
+)
+
+
+def _collect_ui_source_files(ui_dir: Path) -> list[Path]:
+    files: dict[str, Path] = {}
+    for name in UI_CONFIG_FILES:
+        cand = ui_dir / name
+        if cand.is_file():
+            files[name] = cand
+    for sub in ("src", "public"):
+        sub_dir = ui_dir / sub
+        if not sub_dir.is_dir():
+            continue
+        for p in sub_dir.rglob("*"):
+            if p.is_file():
+                files[p.relative_to(ui_dir).as_posix()] = p
+    return [files[k] for k in sorted(files)]
+
+
+def compute_ui_source_hash(ui_dir: Path) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    max_mtime_ns = 0
+    for fp in _collect_ui_source_files(ui_dir):
+        rel = fp.relative_to(ui_dir).as_posix().encode("utf-8")
+        digest.update(rel)
+        digest.update(b"\x00")
+        try:
+            st = fp.stat()
+            if st.st_mtime_ns > max_mtime_ns:
+                max_mtime_ns = st.st_mtime_ns
+            digest.update(fp.read_bytes())
+        except OSError:
+            pass
+        digest.update(b"\x00")
+    return digest.hexdigest(), max_mtime_ns
+
+
+def check_ui_freshness(ui_dir: Path, dist_dir: Path) -> tuple[str, str]:
+    current_hash, max_src_mtime_ns = compute_ui_source_hash(ui_dir)
+    index_file = dist_dir / "index.html"
+    if not index_file.is_file():
+        return "missing", current_hash
+    hash_file = dist_dir / UI_BUILD_HASH_FILENAME
+    if hash_file.is_file():
+        try:
+            stored = hash_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            stored = ""
+        return ("fresh" if stored == current_hash else "stale"), current_hash
+    try:
+        index_mtime_ns = index_file.stat().st_mtime_ns
+    except OSError:
+        return "stale", current_hash
+    if max_src_mtime_ns > index_mtime_ns:
+        return "stale", current_hash
+    try:
+        hash_file.write_text(current_hash + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return "fresh", current_hash
+
+
+def ensure_ui_built(
+    dist_dir: Path,
+    ui_dir: Path | None = None,
+    *,
+    skip_build: bool = False,
+) -> bool:
+    if skip_build:
+        return True
+    if ui_dir is None and os.environ.get("AGY_CONVERSATIONS_UI_DIR"):
+        return True
+    resolved_ui = ui_dir if ui_dir is not None else get_ui_dir()
+    if not (resolved_ui / "package.json").is_file():
+        return True
+    state, current_hash = check_ui_freshness(resolved_ui, dist_dir)
+    if state == "fresh":
+        return True
+    pnpm = shutil.which("pnpm")
+    if not pnpm:
+        if state == "stale":
+            print(
+                "Warning: UI bundle is stale, but 'pnpm' was not found on PATH; serving existing bundle.",
+                file=sys.stderr,
+            )
+            return True
+        print(
+            f"Error: UI bundle not found at {dist_dir} and 'pnpm' was not found on PATH. "
+            "Install pnpm and run 'make ui-build'.",
+            file=sys.stderr,
+        )
+        return False
+
+    print(f"UI bundle is {state}; rebuilding ({resolved_ui})…", flush=True)
+    for step in (
+        [pnpm, "--dir", str(resolved_ui), "install", "--frozen-lockfile"],
+        [pnpm, "--dir", str(resolved_ui), "build"],
+    ):
+        try:
+            res = subprocess.run(step, check=False)
+        except OSError as exc:
+            print(f"Error: failed to run {' '.join(step)}: {exc}", file=sys.stderr)
+            if (dist_dir / "index.html").is_file():
+                print("Warning: serving existing UI bundle.", file=sys.stderr)
+                return True
+            return False
+        if res.returncode != 0:
+            print(
+                f"Error: UI rebuild failed (exit {res.returncode}) during: {' '.join(step)}",
+                file=sys.stderr,
+            )
+            if (dist_dir / "index.html").is_file():
+                print("Warning: serving existing UI bundle.", file=sys.stderr)
+                return True
+            return False
+
+    try:
+        (dist_dir / UI_BUILD_HASH_FILENAME).write_text(current_hash + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
+
+
 def cmd_ui(args: argparse.Namespace) -> int:
     dist_dir = get_ui_dist_dir()
+    if not ensure_ui_built(dist_dir, skip_build=bool(getattr(args, "no_build", False))):
+        return 1
     handler_cls = make_http_handler(dist_dir)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_cls)
     actual_port = server.server_address[1]
@@ -4176,11 +4381,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_res.add_argument("--mode", help="Optional mode override.")
     p_res.add_argument("--print-cmd", action="store_true", help="Print command instead of executing.")
 
-    # ui / serve
-    for subname in ("ui", "serve"):
-        p_ui = sub.add_parser(subname, help="Start the local-only Svelte 5 conversation workbench web UI.")
-        p_ui.add_argument("--port", type=int, default=4410)
-        p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open browser.")
+    # ui
+    p_ui = sub.add_parser("ui", help="Start the local-only Svelte 5 conversation workbench web UI.")
+    p_ui.add_argument("--port", type=int, default=4410)
+    p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open browser.")
+    p_ui.add_argument("--no-build", action="store_true", help="Skip automatic UI rebuild check.")
 
     return parser
 
@@ -4191,7 +4396,7 @@ def main(argv: list[str] | None = None) -> int:
         "list", "show", "search", "graph", "status", "tag", "next",
         "link", "unlink", "digest", "handoff", "branch", "resume",
         "log-queue", "distill", "close-thread",
-        "ui", "serve", "-h", "--help",
+        "ui", "-h", "--help",
     }
     if not raw or raw[0] not in known:
         raw = ["list"] + raw
@@ -4220,7 +4425,6 @@ def main(argv: list[str] | None = None) -> int:
         "distill": cmd_distill,
         "close-thread": cmd_close_thread,
         "ui": cmd_ui,
-        "serve": cmd_ui,
     }
     return dispatch[cmd](args)
 

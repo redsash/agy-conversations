@@ -19,7 +19,7 @@ install:
 	@if [ -L "$(BINDIR)/agy-conversations" ]; then rm "$(BINDIR)/agy-conversations"; fi
 	ln -sfn "$(CURDIR)/bin/agy-conversations" "$(BINDIR)/agy-conversations"
 	@if [ ! -d "$(CURDIR)/ui/dist" ]; then \
-		printf "Note: ui/dist not found — run 'make ui-build' to compile the Svelte 5 UI.\n"; \
+		printf "Note: ui/dist not found — run 'make ui-build' now, or 'agy-conversations ui' will auto-build it on launch.\n"; \
 	fi
 
 uninstall:

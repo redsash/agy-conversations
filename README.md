@@ -50,7 +50,7 @@ By default `make install` links into `~/.local/bin`; override with `make install
 - `handoff` / `branch` — Build or launch a linked fresh-context handoff or exploratory branch.
 - `log-queue` / `distill` / `close-thread` — Integrate with `engineering-log` capture and distillation.
 - `resume <id>` — Resume a conversation in its original workspace.
-- `ui` / `serve` — Start the local-only Svelte 5 web workbench (`http://127.0.0.1:4410` by default).
+- `ui` — Start the local-only Svelte 5 web workbench (`http://127.0.0.1:4410` by default; auto-builds `ui/dist` if missing or stale, use `--no-build` to skip).
 
 Run `agy-conversations <command> --help` for full flags.
 

@@ -9,6 +9,7 @@
     selectedId: string | null;
     searchQuery: string;
     engLogAvailable?: boolean;
+    compact?: boolean;
     onSelect: (id: string) => void;
   }
 
@@ -18,6 +19,7 @@
     selectedId,
     searchQuery,
     engLogAvailable = false,
+    compact = false,
     onSelect
   }: Props = $props();
 
@@ -31,7 +33,7 @@
   let showArchived = $state(false);
   let showEmpty = $state(false);
   let sortBy = $state<SortKey>('age');
-  let groupBy = $state<GroupKey>('none');
+  let groupBy = $state<GroupKey>('project');
 
   const ENG_LOG_OPTIONS: EngLogStatus[] = ['logged', 'queued', 'failed', 'appended', 'skipped', 'unlogged'];
 
@@ -112,21 +114,23 @@
     Boolean(projectFilter || statusFilter || engLogFilter || hasNextOnly || showArchived || showEmpty)
   );
 
+  let visibleOrder = $derived(grouped.flatMap((g) => g.items));
+
   function handleKeyNav(event: KeyboardEvent) {
     const tag = (event.target as HTMLElement | null)?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (filtered.length === 0) return;
+    if (visibleOrder.length === 0) return;
 
     if (event.key === 'j' || event.key === 'ArrowDown') {
       event.preventDefault();
-      const idx = filtered.findIndex((c) => c.id === selectedId);
-      const next = filtered[Math.min(filtered.length - 1, idx + 1)];
+      const idx = visibleOrder.findIndex((c) => c.id === selectedId);
+      const next = visibleOrder[Math.min(visibleOrder.length - 1, idx + 1)];
       if (next) onSelect(next.id);
     } else if (event.key === 'k' || event.key === 'ArrowUp') {
       event.preventDefault();
-      const idx = filtered.findIndex((c) => c.id === selectedId);
+      const idx = visibleOrder.findIndex((c) => c.id === selectedId);
       const prevIdx = idx <= 0 ? 0 : idx - 1;
-      const prev = filtered[prevIdx];
+      const prev = visibleOrder[prevIdx];
       if (prev) onSelect(prev.id);
     }
   }
@@ -134,7 +138,7 @@
 
 <svelte:window onkeydown={handleKeyNav} />
 
-<section class="sessions-shell" aria-label="Conversations list">
+<section class={['sessions-shell', compact && 'is-compact']} aria-label="Conversations list">
   <div class="toolbar">
     <div class="filters-row">
       <label class="control-inline">
@@ -244,17 +248,19 @@
           </div>
         {/if}
 
-        <table class="conv-table">
+        <table class={['conv-table', compact && 'compact']}>
           <thead>
             <tr>
               <th class="col-title">Conversation</th>
-              <th class="col-status">Status</th>
-              <th class="col-project">Project</th>
-              <th class="col-num">Turns</th>
-              <th class="col-ctx">Context</th>
-              <th class="col-num">Cost</th>
-              <th class="col-num">Next</th>
-              <th class="col-num">Age</th>
+              {#if !compact}
+                <th class="col-status">Status</th>
+                <th class="col-project">Project</th>
+                <th class="col-num">Turns</th>
+                <th class="col-ctx">Context</th>
+                <th class="col-num">Cost</th>
+                <th class="col-num">Next</th>
+                <th class="col-num">Age</th>
+              {/if}
             </tr>
           </thead>
           <tbody>
@@ -312,6 +318,7 @@
                     </div>
                   </button>
                 </td>
+                {#if !compact}
                 <td class="col-status">
                   <span class="status-pill status-{conv.status}">
                     <span class="status-dot"></span>
@@ -370,6 +377,7 @@
                   {/if}
                 </td>
                 <td class="col-num tabular muted">{conv.age}</td>
+                {/if}
               </tr>
             {/each}
           </tbody>
@@ -471,10 +479,16 @@
   }
 
   .col-title { width: 42%; min-width: 240px; }
+  .conv-table.compact .col-title { width: 100%; min-width: 0; }
   .col-status { width: 104px; }
   .col-project { width: 132px; }
   .col-num { width: 64px; text-align: right; }
   .col-ctx { width: 92px; }
+
+  .sessions-shell.is-compact .toolbar {
+    padding: 6px 10px;
+    gap: 6px;
+  }
 
   .conv-row {
     border-bottom: 1px solid var(--border);
