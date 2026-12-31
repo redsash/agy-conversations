@@ -316,6 +316,21 @@ class TestAgyConversations(unittest.TestCase):
         int_ids = {c["id"] for c in json.loads(proc_int.stdout)["conversations"]}
         self.assertIn(self.id_digest, int_ids)
 
+    def test_list_outputs_full_ids(self) -> None:
+        wide_env = dict(self.env, COLUMNS="180")
+        narrow_env = dict(self.env, COLUMNS="110")
+
+        for label, args, env in (
+            ("wide", ["list"], wide_env),
+            ("narrow", ["list"], narrow_env),
+            ("compact", ["list", "--compact"], wide_env),
+        ):
+            with self.subTest(mode=label):
+                proc = run_cli(args, env)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                for conv_id in (self.id_a, self.id_b, self.id_c):
+                    self.assertIn(conv_id, proc.stdout)
+
     def test_graph_auto_edges_and_formats(self) -> None:
         proc = run_cli(["graph", "--json"], self.env)
         self.assertEqual(proc.returncode, 0, proc.stderr)

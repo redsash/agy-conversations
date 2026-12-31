@@ -2655,11 +2655,14 @@ def render_row(
 
 def _render_list_table(items: list[dict[str, Any]], pal: Palette, verbose: bool = False) -> None:
     term_w = shutil.get_terminal_size((120, 24)).columns
-    wide = term_w >= 118
+    id_w = max(36, max((len(c["id"]) for c in items), default=36))
+    wide_fixed = id_w + 4 + 10 + 18 + 7 + 11 + 6 + 3 + 3 + 1 + (11 * 3 + 1)
+    narrow_fixed = id_w + 4 + 8 + 14 + 6 + 3 + (7 * 3 + 1)
+    wide = term_w >= wide_fixed + 20
     if wide:
-        title_w = max(24, min(42, term_w - 86))
+        title_w = max(20, min(48, term_w - wide_fixed))
         columns = [
-            ("ID", 8, "left"),
+            ("ID", id_w, "left"),
             ("Age", 4, "right"),
             ("Status", 10, "left"),
             ("Project", 18, "left"),
@@ -2672,9 +2675,9 @@ def _render_list_table(items: list[dict[str, Any]], pal: Palette, verbose: bool 
             ("D", 1, "left"),
         ]
     else:
-        title_w = max(18, min(32, term_w - 58))
+        title_w = max(18, min(42, term_w - narrow_fixed))
         columns = [
-            ("ID", 8, "left"),
+            ("ID", id_w, "left"),
             ("Age", 4, "right"),
             ("Status", 8, "left"),
             ("Project", 14, "left"),
@@ -2701,7 +2704,7 @@ def _render_list_table(items: list[dict[str, Any]], pal: Palette, verbose: bool 
 
         if wide:
             cells = [
-                c["short_id"],
+                c["id"],
                 c["age"],
                 c["status"],
                 c["project_name"],
@@ -2728,7 +2731,7 @@ def _render_list_table(items: list[dict[str, Any]], pal: Palette, verbose: bool 
             ]
         else:
             cells = [
-                c["short_id"],
+                c["id"],
                 c["age"],
                 c["status"],
                 c["project_name"],
@@ -2800,7 +2803,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             sc = pal.status_style(c["status"])
             nxt = f" [{c['open_next_count']} next]" if c["open_next_count"] else ""
             print(
-                f"{pal.cyan}{c['short_id']}{pal.reset}  {c['age']:>4}  "
+                f"{pal.cyan}{c['id']}{pal.reset}  {c['age']:>4}  "
                 f"{sc}{c['status']:<10}{pal.reset}  {c['project_name']:<18}  "
                 f"{truncate(c['title'], 44)}{pal.yellow}{nxt}{pal.reset}"
             )

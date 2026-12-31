@@ -643,7 +643,7 @@
   }
 
   .workspace.with-inspector {
-    grid-template-columns: minmax(0, 1fr) 410px;
+    grid-template-columns: minmax(0, 1fr) clamp(480px, 35vw, 560px);
   }
 
   .main-pane,
@@ -682,7 +682,7 @@
     box-shadow: var(--shadow-overlay);
   }
 
-  @media (max-width: 1020px) {
+  @media (max-width: 1080px) {
     .cost-summary {
       display: none;
     }
