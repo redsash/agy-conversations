@@ -1,0 +1,4226 @@
+#!/usr/bin/env python3
+"""
+Antigravity CLI (agy) — Conversation Manager, Graph, Handoff Engine & Local Web UI Server.
+Zero-dependency Python 3 CLI with optional agy-usage-pricing.json rate overrides.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shlex
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.parse
+import webbrowser
+from collections import defaultdict, deque
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+# Safe UTF-8 output on non-UTF8 consoles
+if hasattr(sys.stdout, "reconfigure"):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+
+SCHEMA_VERSION = 1
+CACHE_VERSION = 2
+
+VALID_STATUSES = (
+    "active",
+    "waiting",
+    "paused",
+    "experiment",
+    "blocked",
+    "done",
+    "archived",
+)
+VALID_PRIORITIES = ("high", "normal", "low")
+VALID_EDGE_KINDS = ("handoff", "branch", "relates", "blocks", "spawned", "supersedes")
+
+INTERNAL_DIGEST_MARKER = "[AGY_CONVERSATIONS_DIGEST]"
+INTERNAL_AUTOMATION_MARKERS = (
+    INTERNAL_DIGEST_MARKER,
+    "[engineering-log-distill]",
+)
+CONTEXT_WARN_TOKENS = 150_000
+CONTEXT_MAX_TOKENS = 250_000
+
+DEFAULT_MODEL_RATES: dict[str, tuple[float, float, float]] = {
+    "gemini-4-carbon":        (4.00, 0.20,  20.00),
+    "gemini-4-argon":         (4.00, 0.20,  20.00),
+    "gemini-4-neon":          (3.00, 0.15,  15.00),
+    "gemini-4-hydrogen":      (1.50, 0.075,  7.50),
+    "gemini-3.8-flash":       (0.75, 0.075,  3.75),
+    "gemini-3.7-flash":       (0.75, 0.075,  3.75),
+    "gemini-3.1-pro-preview": (2.00, 0.20,  12.00),
+    "gemini-3.1-flash-lite":  (0.25, 0.025,  1.50),
+    "gemini-3-pro-image":     (2.00, 0.20,  12.00),
+}
+
+DIGEST_JSON_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": [
+        "one_liner",
+        "what_was_done",
+        "whats_remaining",
+        "suggested_next",
+        "suggested_status",
+        "handoff_context",
+    ],
+    "properties": {
+        "one_liner": {"type": "string"},
+        "what_was_done": {"type": "array", "items": {"type": "string"}},
+        "whats_remaining": {"type": "array", "items": {"type": "string"}},
+        "suggested_next": {"type": "array", "items": {"type": "string"}},
+        "suggested_status": {
+            "type": "string",
+            "enum": ["active", "waiting", "paused", "experiment", "blocked", "done"],
+        },
+        "handoff_context": {"type": "string"},
+    },
+}
+
+USER_REQUEST_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+METADATA_BLOCK_RE = re.compile(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", re.DOTALL)
+SYSTEM_BLOCK_RE = re.compile(r"<SYSTEM_MESSAGE>.*?</SYSTEM_MESSAGE>", re.DOTALL)
+AGY_REF_RE = re.compile(
+    r"\[agy-ref:([0-9a-fA-F-]{8,36})(?:\s+kind:([a-z]+))?\]"
+)
+CONVERSATION_URI_RE = re.compile(r"conversation://([0-9a-fA-F-]{8,36})")
+UNCHECKED_BOX_RE = re.compile(r"^\s*[-*]\s+\[\s\]\s+(.+)$", re.MULTILINE)
+PBTXT_STRING_RE = {
+    "title": re.compile(r'\btitle:\s*"((?:\\.|[^"\\])*)"'),
+}
+PBTXT_BOOL_RE = {
+    "pinned": re.compile(r"\bpinned:\s*(true|false)\b"),
+    "starred": re.compile(r"\bstarred:\s*(true|false)\b"),
+    "archived": re.compile(r"\barchived:\s*(true|false)\b"),
+    "plan_execute": re.compile(r"\bplan_execute:\s*(true|false)\b"),
+    "marked_as_unread": re.compile(r"\bmarked_as_unread:\s*(true|false)\b"),
+}
+PBTXT_TAG_RE = re.compile(r'\btags:\s*"((?:\\.|[^"\\])*)"')
+PBTXT_VIEW_TIME_RE = re.compile(r"last_user_view_time:\s*\{\s*seconds:\s*(\d+)")
+
+UUID_DIR_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+EDGE_SOURCE_PRIORITY = {
+    "manual": 5,
+    "native": 4,
+    "eng-log": 3,
+    "auto-ref": 2,
+    "auto-mention": 1,
+}
+
+# ── ANSI Styling ─────────────────────────────────────────────────────────────
+
+
+class Palette:
+    def __init__(self, enabled: bool) -> None:
+        self.enabled = enabled
+        self.cyan = "\033[96m" if enabled else ""
+        self.blue = "\033[94m" if enabled else ""
+        self.green = "\033[92m" if enabled else ""
+        self.yellow = "\033[93m" if enabled else ""
+        self.red = "\033[91m" if enabled else ""
+        self.magenta = "\033[95m" if enabled else ""
+        self.bold = "\033[1m" if enabled else ""
+        self.dim = "\033[2m" if enabled else ""
+        self.reset = "\033[0m" if enabled else ""
+
+    def status_style(self, status: str) -> str:
+        if not self.enabled:
+            return ""
+        mapping = {
+            "running": f"{self.bold}{self.cyan}",
+            "active": self.green,
+            "waiting": self.yellow,
+            "blocked": f"{self.bold}{self.red}",
+            "experiment": self.magenta,
+            "paused": self.dim,
+            "done": self.blue,
+            "archived": self.dim,
+        }
+        return mapping.get(status, "")
+
+
+def make_palette(no_color: bool = False, as_json: bool = False) -> Palette:
+    enabled = (
+        not no_color
+        and not as_json
+        and not os.environ.get("NO_COLOR")
+        and sys.stdout.isatty()
+    )
+    return Palette(enabled)
+
+
+# ── Paths & Config ───────────────────────────────────────────────────────────
+
+
+def get_store_dir() -> Path:
+    env = os.environ.get("AGY_CONVERSATIONS_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".gemini" / "config" / "agy-conversations"
+
+
+def get_store_path() -> Path:
+    return get_store_dir() / "store.json"
+
+
+def get_cache_path() -> Path:
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".cache"
+    return base / "agy-conversations" / "metrics-v1.json"
+
+
+def get_data_dirs(include_desktop: bool = True) -> list[tuple[str, Path]]:
+    gemini_dir = Path.home() / ".gemini"
+    dirs: list[tuple[str, Path]] = [("cli", gemini_dir / "antigravity-cli")]
+    if include_desktop:
+        dirs.append(("desktop", gemini_dir / "antigravity"))
+    return dirs
+
+
+def get_ui_dist_dir() -> Path:
+    env = os.environ.get("AGY_CONVERSATIONS_UI_DIR")
+    if env:
+        return Path(env).expanduser()
+    return Path(__file__).resolve().parent.parent / "ui" / "dist"
+
+
+def load_pricing() -> tuple[dict[str, tuple[float, float, float]], str]:
+    candidates: list[Path] = []
+    env_path = os.environ.get("AGY_USAGE_PRICING")
+    if env_path:
+        candidates.append(Path(env_path).expanduser())
+    script_dir = Path(__file__).resolve().parent
+    candidates.append(script_dir / "agy-usage-pricing.json")
+    candidates.append(script_dir.parent / "agy-usage-pricing.json")
+    candidates.append(Path(__file__).parent / "agy-usage-pricing.json")
+    candidates.append(Path.home() / ".local" / "bin" / "agy-usage-pricing.json")
+    candidates.append(Path.home() / ".gemini" / "config" / "agy-usage-pricing.json")
+
+    for p in candidates:
+        if p.is_file():
+            try:
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                models = raw.get("models", {})
+                loaded = {
+                    k: (float(v["input"]), float(v["cached"]), float(v["output"]))
+                    for k, v in models.items()
+                }
+                if loaded:
+                    return loaded, p.name
+            except Exception:
+                continue
+    return DEFAULT_MODEL_RATES, "built-in"
+
+
+def normalize_model_name(model_name: str) -> str:
+    if not model_name:
+        return "unknown"
+    for suffix in ("-xhigh", "-high", "-medium", "-low"):
+        if model_name.endswith(suffix):
+            return model_name[: -len(suffix)]
+    return model_name
+
+
+def calc_cost(
+    rates_map: dict[str, tuple[float, float, float]],
+    model_name: str,
+    inp: int,
+    out: int,
+    cached: int,
+) -> tuple[float, float, bool]:
+    base = normalize_model_name(model_name)
+    rates = rates_map.get(base)
+    if not rates:
+        return 0.0, 0.0, False
+    in_r, cache_r, out_r = rates
+    cost = (inp * in_r + cached * cache_r + out * out_r) / 1_000_000
+    saved = (cached * (in_r - cache_r)) / 1_000_000
+    return cost, saved, True
+
+
+# ── Formatting Helpers ───────────────────────────────────────────────────────
+
+
+def now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def parse_iso_ts(value: str | None) -> float:
+    if not value:
+        return 0.0
+    s = str(value).strip()
+    if not s or s.startswith("0001-01-01"):
+        return 0.0
+    try:
+        s_norm = s.replace("Z", "+00:00")
+        dt = datetime.datetime.fromisoformat(s_norm)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        # Handle SQLite space-separated timestamps with optional fractional digits
+        try:
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})", s)
+            if m:
+                dt = datetime.datetime.fromisoformat(f"{m.group(1)}T{m.group(2)}+00:00")
+                return dt.timestamp()
+        except Exception:
+            pass
+    return 0.0
+
+
+def fmt_tok(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}K"
+    return str(n)
+
+
+def fmt_usd(val: float) -> str:
+    if val >= 1000:
+        return f"${val:,.0f}"
+    if val >= 100:
+        return f"${val:,.1f}"
+    return f"${val:,.2f}"
+
+
+def fmt_bytes(n: int) -> str:
+    if n >= 1024 * 1024 * 1024:
+        return f"{n / (1024 ** 3):.1f} GB"
+    if n >= 1024 * 1024:
+        return f"{n / (1024 ** 2):.1f} MB"
+    if n >= 1024:
+        return f"{n / 1024:.1f} KB"
+    return f"{n} B"
+
+
+def fmt_age(ts: float, now: float | None = None) -> str:
+    if ts <= 0:
+        return "—"
+    now_val = now if now is not None else time.time()
+    delta = max(0, int(now_val - ts))
+    if delta < 60:
+        return "now"
+    if delta < 3600:
+        return f"{delta // 60}m"
+    if delta < 86400:
+        return f"{delta // 3600}h"
+    if delta < 86400 * 30:
+        return f"{delta // 86400}d"
+    if delta < 86400 * 365:
+        return f"{delta // (86400 * 30)}mo"
+    return f"{delta // (86400 * 365)}y"
+
+
+def fmt_local_time(ts: float) -> str:
+    if ts <= 0:
+        return "—"
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
+
+
+def collapse_home(path: str) -> str:
+    if not path:
+        return ""
+    home = str(Path.home())
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def truncate(text: str, width: int) -> str:
+    s = " ".join((text or "").split())
+    if width <= 0:
+        return ""
+    if len(s) <= width:
+        return s
+    if width == 1:
+        return "…"
+    return s[: width - 1] + "…"
+
+
+def short_id(conv_id: str) -> str:
+    return conv_id[:8]
+
+
+def make_item_id(seed: str) -> str:
+    digest = hashlib.sha1(f"{seed}:{time.time_ns()}".encode("utf-8")).hexdigest()
+    return digest[:8]
+
+
+def clean_user_prompt(raw: str) -> str:
+    if not raw:
+        return ""
+    m = USER_REQUEST_RE.search(raw)
+    if m:
+        text = m.group(1)
+    else:
+        text = METADATA_BLOCK_RE.sub("", raw)
+        text = SYSTEM_BLOCK_RE.sub("", text)
+    return text.strip()
+
+
+def clean_assistant_text(raw: str) -> str:
+    if not raw:
+        return ""
+    return raw.strip()
+
+
+# ── Store & Cache I/O ────────────────────────────────────────────────────────
+
+
+def default_store() -> dict[str, Any]:
+    return {
+        "version": SCHEMA_VERSION,
+        "conversations": {},
+        "edges": [],
+        "digests": {},
+        "settings": {
+            "digest_model": "gemini-4-hydrogen-low",
+            "include_desktop": True,
+            "hide_empty": True,
+        },
+    }
+
+
+def load_store() -> dict[str, Any]:
+    path = get_store_path()
+    if not path.is_file():
+        return default_store()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return default_store()
+    except Exception:
+        return default_store()
+    base = default_store()
+    base["version"] = data.get("version", SCHEMA_VERSION)
+    if isinstance(data.get("conversations"), dict):
+        base["conversations"] = data["conversations"]
+    if isinstance(data.get("edges"), list):
+        base["edges"] = data["edges"]
+    if isinstance(data.get("digests"), dict):
+        base["digests"] = data["digests"]
+    if isinstance(data.get("settings"), dict):
+        base["settings"].update(data["settings"])
+    return base
+
+
+def atomic_write_json(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(payload, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def save_store(store: dict[str, Any]) -> None:
+    atomic_write_json(get_store_path(), store)
+
+
+def ensure_conv_entry(store: dict[str, Any], conv_id: str) -> dict[str, Any]:
+    convs = store.setdefault("conversations", {})
+    entry = convs.get(conv_id)
+    if not isinstance(entry, dict):
+        entry = {
+            "status": None,
+            "priority": "normal",
+            "summary": "",
+            "notes": "",
+            "tags": [],
+            "next": [],
+            "updated_at": now_iso(),
+        }
+        convs[conv_id] = entry
+    entry.setdefault("status", None)
+    entry.setdefault("priority", "normal")
+    entry.setdefault("summary", "")
+    entry.setdefault("notes", "")
+    entry.setdefault("tags", [])
+    entry.setdefault("next", [])
+    return entry
+
+
+def load_metrics_cache(rates_source: str) -> dict[str, Any]:
+    path = get_cache_path()
+    if not path.is_file():
+        return {"version": CACHE_VERSION, "rates_source": rates_source, "entries": {}}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and data.get("version") == CACHE_VERSION
+            and data.get("rates_source") == rates_source
+            and isinstance(data.get("entries"), dict)
+        ):
+            return data
+    except Exception:
+        pass
+    return {"version": CACHE_VERSION, "rates_source": rates_source, "entries": {}}
+
+
+def save_metrics_cache(cache: dict[str, Any]) -> None:
+    try:
+        atomic_write_json(get_cache_path(), cache)
+    except Exception:
+        pass
+
+
+# ── Engineering Log Integration ──────────────────────────────────────────────
+
+
+def get_eng_log_dir() -> Path:
+    raw = os.environ.get("ENGINEERING_LOG_DIR", "").strip()
+    return Path(raw).expanduser().resolve() if raw else (Path.home() / "engineering-log").resolve()
+
+
+def find_eng_log_script() -> Path | None:
+    env_script = os.environ.get("ENGINEERING_LOG_SCRIPT", "").strip()
+    candidates: list[Path] = []
+    if env_script:
+        candidates.append(Path(env_script).expanduser())
+    home = Path.home()
+    candidates.extend([
+        home / ".gemini" / "config" / "skills" / "engineering-log" / "scripts" / "eng_log.py",
+        home / ".agents" / "skills" / "engineering-log" / "scripts" / "eng_log.py",
+        Path(__file__).resolve().parent.parent.parent / "skills-enzebot" / "engineering-log" / "scripts" / "eng_log.py",
+    ])
+    for cand in candidates:
+        if cand.is_file():
+            return cand.resolve()
+    return None
+
+
+def _slugify_project(name: str) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    return cleaned[:64].rstrip("-") or "general"
+
+
+def _normalize_eng_rule_key(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _merge_unique_eng_items(base: list[Any], extra: list[Any]) -> list[Any]:
+    out = list(base)
+    seen = {json.dumps(x, sort_keys=True, ensure_ascii=False) for x in out}
+    for item in extra:
+        key = json.dumps(item, sort_keys=True, ensure_ascii=False)
+        if key not in seen:
+            seen.add(key)
+            out.append(item)
+    return out
+
+
+def load_eng_log_state(eng_dir: Path | None = None) -> dict[str, Any]:
+    resolved_dir = (eng_dir or get_eng_log_dir()).resolve()
+    script_path = find_eng_log_script()
+    empty_state: dict[str, Any] = {
+        "available": False,
+        "dir": str(resolved_dir),
+        "script_path": str(script_path) if script_path else "",
+        "entries_by_id": {},
+        "entries_by_conv": {},
+        "entries_by_project": {},
+        "pending_by_conv": {},
+        "processed_by_conv": {},
+        "open_threads": [],
+        "pending_count": 0,
+        "failed_count": 0,
+        "logged_count": 0,
+    }
+    if not resolved_dir.is_dir():
+        return empty_state
+
+    records: list[dict[str, Any]] = []
+    ledgers_dir = resolved_dir / "ledgers"
+    if ledgers_dir.is_dir():
+        for lf in sorted(ledgers_dir.glob("**/*.jsonl")):
+            try:
+                for raw_line in lf.read_text(encoding="utf-8", errors="replace").splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        records.append(rec)
+            except (OSError, ValueError) as exc:
+                print(f"Warning: failed to read engineering-log ledger {lf}: {exc}", file=sys.stderr)
+
+    records.sort(key=lambda r: (str(r.get("created_at") or ""), 0 if r.get("record_type") == "entry" else 1))
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    for rec in records:
+        rtype = rec.get("record_type")
+        if rtype == "entry" and rec.get("id"):
+            eid = str(rec["id"])
+            entries_by_id[eid] = {
+                "id": eid,
+                "created_at": str(rec.get("created_at") or ""),
+                "file_path": str(rec.get("file_path") or ""),
+                "title": str(rec.get("title") or ""),
+                "summary": str(rec.get("summary") or ""),
+                "project": _slugify_project(str(rec.get("project") or "general")),
+                "session_shape": str(rec.get("session_shape") or ""),
+                "outcome": str(rec.get("outcome") or ""),
+                "confidence": str(rec.get("confidence") or ""),
+                "shelf_life": str(rec.get("shelf_life") or ""),
+                "actor": dict(rec.get("actor") or {}) if isinstance(rec.get("actor"), dict) else {},
+                "metrics": dict(rec.get("metrics") or {}) if isinstance(rec.get("metrics"), dict) else {},
+                "telemetry": dict(rec.get("telemetry") or {}) if isinstance(rec.get("telemetry"), dict) else {},
+                "belief_revisions": list(rec.get("belief_revisions") or []),
+                "dead_ends": list(rec.get("dead_ends") or []),
+                "findings": list(rec.get("findings") or []),
+                "rule_candidates": list(rec.get("rule_candidates") or []),
+                "open_threads": [str(t) for t in (rec.get("open_threads") or []) if str(t).strip()],
+                "links": list(rec.get("links") or []),
+                "_superseded_by": None,
+                "_graduated_rules": [],
+            }
+        elif rtype == "addendum":
+            tid = str(rec.get("target_id") or "")
+            ent = entries_by_id.get(tid)
+            if ent is None:
+                continue
+            if rec.get("outcome"):
+                ent["outcome"] = str(rec["outcome"])
+            if rec.get("findings"):
+                ent["findings"] = _merge_unique_eng_items(ent["findings"], list(rec["findings"]))
+            if rec.get("rule_candidates"):
+                ent["rule_candidates"] = _merge_unique_eng_items(
+                    ent["rule_candidates"], list(rec["rule_candidates"])
+                )
+            if rec.get("links"):
+                ent["links"] = _merge_unique_eng_items(ent["links"], list(rec["links"]))
+            if rec.get("open_threads"):
+                ent["open_threads"] = _merge_unique_eng_items(
+                    ent["open_threads"], [str(t) for t in rec["open_threads"] if str(t).strip()]
+                )
+            closed = {str(t).strip() for t in (rec.get("closed_threads") or []) if str(t).strip()}
+            if closed:
+                ent["open_threads"] = [t for t in ent["open_threads"] if t.strip() not in closed]
+            promoted = {
+                _normalize_eng_rule_key(str(r))
+                for r in (rec.get("promoted_rules") or [])
+                if str(r).strip()
+            }
+            if promoted:
+                remaining_rc: list[Any] = []
+                graduated = list(ent["_graduated_rules"])
+                grad_keys = {
+                    _normalize_eng_rule_key(str(x.get("rule") if isinstance(x, dict) else x))
+                    for x in graduated
+                }
+                for rc in ent["rule_candidates"]:
+                    rtxt = str(rc.get("rule") if isinstance(rc, dict) else rc)
+                    rkey = _normalize_eng_rule_key(rtxt)
+                    if rkey in promoted:
+                        if rkey not in grad_keys:
+                            graduated.append(rc)
+                            grad_keys.add(rkey)
+                    else:
+                        remaining_rc.append(rc)
+                ent["rule_candidates"] = remaining_rc
+                ent["_graduated_rules"] = graduated
+
+    # Resolve superseded pointers
+    for ent in entries_by_id.values():
+        for lnk in ent["links"]:
+            if isinstance(lnk, dict) and lnk.get("rel") == "supersedes":
+                tgt = entries_by_id.get(str(lnk.get("target_id") or ""))
+                if tgt is not None:
+                    tgt["_superseded_by"] = ent["id"]
+
+    ordered = sorted(entries_by_id.values(), key=lambda e: e["created_at"], reverse=True)
+    entries_by_conv: dict[str, dict[str, Any]] = {}
+    entries_by_project: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    open_threads: list[dict[str, Any]] = []
+    now_ts = time.time()
+
+    for ent in ordered:
+        cid = str((ent.get("actor") or {}).get("conversation_id") or "").strip()
+        if cid and cid not in entries_by_conv:
+            entries_by_conv[cid] = ent
+        if ent["_superseded_by"]:
+            continue
+        entries_by_project[ent["project"]].append(ent)
+        created_ts = parse_iso_ts(ent["created_at"])
+        age_days = max(0, int((now_ts - created_ts) // 86400)) if created_ts > 0 else 0
+        for text in ent["open_threads"]:
+            open_threads.append({
+                "entry_id": ent["id"],
+                "entry_title": ent["title"],
+                "project_name": ent["project"],
+                "conversation_id": cid,
+                "short_id": short_id(cid) if cid else "",
+                "created_at": ent["created_at"],
+                "age_days": age_days,
+                "stale": age_days >= 21,
+                "text": text,
+            })
+
+    pending_by_conv: dict[str, dict[str, Any]] = {}
+    pending_dir = resolved_dir / "pending"
+    if pending_dir.is_dir():
+        for pf in sorted(pending_dir.glob("*.json")):
+            if pf.name.startswith("."):
+                continue
+            try:
+                stub = json.loads(pf.read_text(encoding="utf-8"))
+                if isinstance(stub, dict):
+                    cid = str(stub.get("conversation_id") or "").strip()
+                    if cid:
+                        stub["_stub_file"] = pf.name
+                        pending_by_conv[cid] = stub
+            except (OSError, ValueError) as exc:
+                print(f"Warning: failed to read pending stub {pf}: {exc}", file=sys.stderr)
+
+    processed_by_conv: dict[str, dict[str, Any]] = {}
+    proc_path = resolved_dir / "state" / "processed_convs.json"
+    if proc_path.is_file():
+        try:
+            proc_data = json.loads(proc_path.read_text(encoding="utf-8"))
+            raw_proc = proc_data.get("processed") if isinstance(proc_data, dict) else None
+            if isinstance(raw_proc, dict):
+                processed_by_conv = {
+                    str(k): v for k, v in raw_proc.items() if isinstance(v, dict)
+                }
+        except (OSError, ValueError) as exc:
+            print(f"Warning: failed to read {proc_path}: {exc}", file=sys.stderr)
+
+    failed_cids = {
+        cid
+        for cid, stub in pending_by_conv.items()
+        if int(stub.get("retry_count") or 0) > 0 and cid not in entries_by_conv
+    } | {
+        cid
+        for cid, prec in processed_by_conv.items()
+        if prec.get("status") == "failed" and cid not in entries_by_conv
+    }
+    queued_cids = {
+        cid for cid in pending_by_conv if cid not in entries_by_conv and cid not in failed_cids
+    }
+
+    return {
+        "available": True,
+        "dir": str(resolved_dir),
+        "script_path": str(script_path) if script_path else "",
+        "entries_by_id": entries_by_id,
+        "entries_by_conv": entries_by_conv,
+        "entries_by_project": dict(entries_by_project),
+        "pending_by_conv": pending_by_conv,
+        "processed_by_conv": processed_by_conv,
+        "open_threads": open_threads,
+        "pending_count": len(queued_cids),
+        "failed_count": len(failed_cids),
+        "logged_count": len(entries_by_conv),
+    }
+
+
+def build_conv_eng_log_info(cid: str, eng_state: dict[str, Any]) -> dict[str, Any] | None:
+    if not eng_state.get("available"):
+        return None
+    ent = eng_state["entries_by_conv"].get(cid)
+    pending = eng_state["pending_by_conv"].get(cid)
+    processed = eng_state["processed_by_conv"].get(cid)
+    if ent is not None:
+        status = "logged"
+    elif (pending and int(pending.get("retry_count") or 0) > 0) or (
+        processed and processed.get("status") == "failed"
+    ):
+        status = "failed"
+    elif pending is not None:
+        status = "queued"
+    elif processed and processed.get("status") == "appended":
+        status = "appended"
+    elif processed and processed.get("status") == "skipped":
+        status = "skipped"
+    else:
+        status = "unlogged"
+
+    return {
+        "status": status,
+        "entry_id": ent["id"] if ent else None,
+        "entry_path": (
+            str((Path(eng_state["dir"]) / ent["file_path"]).resolve())
+            if (ent and ent.get("file_path"))
+            else None
+        ),
+        "title": ent.get("title") if ent else None,
+        "created_at": ent.get("created_at") if ent else None,
+        "session_shape": ent.get("session_shape") if ent else None,
+        "outcome": ent.get("outcome") if ent else None,
+        "confidence": ent.get("confidence") if ent else None,
+        "shelf_life": ent.get("shelf_life") if ent else None,
+        "superseded_by": ent.get("_superseded_by") if ent else None,
+        "friction": (ent.get("metrics") or {}).get("friction") if ent else None,
+        "value": (ent.get("metrics") or {}).get("value") if ent else None,
+        "agent_impact": (ent.get("telemetry") or {}).get("agent_impact") if ent else None,
+        "agent_failure_modes": (
+            list((ent.get("telemetry") or {}).get("agent_failure_modes") or []) if ent else []
+        ),
+        "belief_revisions": list(ent.get("belief_revisions") or []) if ent else [],
+        "dead_ends": list(ent.get("dead_ends") or []) if ent else [],
+        "rule_candidates": list(ent.get("rule_candidates") or []) if ent else [],
+        "graduated_rules": list(ent.get("_graduated_rules") or []) if ent else [],
+        "open_threads": list(ent.get("open_threads") or []) if ent else [],
+        "pending": (
+            {
+                "stub_file": pending.get("_stub_file"),
+                "updated_at": pending.get("updated_at") or pending.get("created_at"),
+                "retry_count": int(pending.get("retry_count") or 0),
+                "last_error": str(pending.get("last_error") or ""),
+            }
+            if pending
+            else None
+        ),
+        "processed": (
+            {
+                "status": processed.get("status"),
+                "detail": str(processed.get("detail") or ""),
+                "processed_at": processed.get("processed_at"),
+            }
+            if processed
+            else None
+        ),
+    }
+
+
+def _require_eng_log_script() -> Path:
+    script = find_eng_log_script()
+    if script is None:
+        raise RuntimeError(
+            "engineering-log script not found. Install the engineering-log skill or set ENGINEERING_LOG_SCRIPT."
+        )
+    return script
+
+
+def queue_conv_for_eng_log(conv: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
+    script = _require_eng_log_script()
+    eng_dir = get_eng_log_dir()
+    eng_state = load_eng_log_state(eng_dir)
+    cid = conv["id"]
+    existing = eng_state["entries_by_conv"].get(cid)
+    if existing is not None:
+        raise ValueError(f"Conversation {conv['short_id']} is already logged as entry {existing['id']}.")
+
+    if force:
+        proc_path = eng_dir / "state" / "processed_convs.json"
+        if proc_path.is_file():
+            try:
+                proc_data = json.loads(proc_path.read_text(encoding="utf-8"))
+                proc_map = proc_data.get("processed") if isinstance(proc_data, dict) else None
+                if isinstance(proc_map, dict) and cid in proc_map:
+                    if str((proc_map[cid] or {}).get("status") or "") in ("skipped", "failed"):
+                        del proc_map[cid]
+                        atomic_write_json(proc_path, proc_data)
+            except (OSError, ValueError) as exc:
+                print(f"Warning: could not update {proc_path}: {exc}", file=sys.stderr)
+
+    payload = {
+        "conversationId": cid,
+        "cwd": conv.get("workspace_path") or "",
+        "transcriptPath": conv.get("transcript_path") or "",
+        "modelName": conv.get("last_model") or "",
+        "lastUserInput": conv.get("last_user_prompt") or conv.get("first_user_prompt") or "",
+        "terminationReason": "NO_TOOL_CALL",
+    }
+    sub_env = {k: v for k, v in os.environ.items() if k != "ENGINEERING_LOG_HOOK_SKIP"}
+    proc = subprocess.run(
+        [sys.executable, str(script), "hook", "--dir", str(eng_dir), "--mode", "agy-stop", "--min-steps", "0"],
+        input=json.dumps(payload),
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"eng_log.py agy-stop failed (exit {proc.returncode}): {truncate(err, 240)}")
+
+    refreshed = load_eng_log_state(eng_dir)
+    stub = refreshed["pending_by_conv"].get(cid)
+    if stub is None:
+        raise RuntimeError(f"Pending bookmark was not created for {conv['short_id']}.")
+    return {"status": "queued", "conversation_id": cid, "stub_file": stub.get("_stub_file"), "dir": str(eng_dir)}
+
+
+def distill_conv_now(
+    conv: dict[str, Any],
+    *,
+    model: str | None = None,
+    sync_rules: bool = True,
+    promote_ledger: bool = True,
+) -> dict[str, Any]:
+    script = _require_eng_log_script()
+    eng_dir = get_eng_log_dir()
+    eng_state = load_eng_log_state(eng_dir)
+    cid = conv["id"]
+    if cid not in eng_state["pending_by_conv"]:
+        queue_conv_for_eng_log(conv, force=True)
+
+    cmd = [sys.executable, str(script), "distill", "--dir", str(eng_dir), "--id", cid]
+    if model:
+        cmd.extend(["--model", model])
+    if sync_rules:
+        cmd.append("--sync-rules")
+        if promote_ledger:
+            cmd.append("--promote-ledger")
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=240)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"eng_log.py distill failed (exit {proc.returncode}): {truncate(err, 280)}")
+    try:
+        return json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid JSON from eng_log.py distill: {exc}") from exc
+
+
+def close_eng_log_thread(entry_id: str, thread_text: str, *, note: str = "") -> dict[str, Any]:
+    script = _require_eng_log_script()
+    eng_dir = get_eng_log_dir()
+    payload = {
+        "note": note.strip() or "Closed from agy-conversations.",
+        "closed_threads": [thread_text],
+    }
+    proc = subprocess.run(
+        [sys.executable, str(script), "append", "--dir", str(eng_dir), "--id", entry_id, "--input", "-"],
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout).strip()
+        raise RuntimeError(f"eng_log.py append failed (exit {proc.returncode}): {truncate(err, 240)}")
+    try:
+        return json.loads(proc.stdout)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid JSON from eng_log.py append: {exc}") from exc
+
+
+# ── Workspace, Git & Annotation Readers ──────────────────────────────────────
+
+
+def read_git_branch(workspace_path: str) -> str:
+    if not workspace_path:
+        return ""
+    wp = Path(workspace_path)
+    if not wp.is_dir():
+        return ""
+    git_entry = wp / ".git"
+    git_dir: Path | None = None
+    if git_entry.is_dir():
+        git_dir = git_entry
+    elif git_entry.is_file():
+        try:
+            text = git_entry.read_text(encoding="utf-8", errors="ignore").strip()
+            if text.startswith("gitdir:"):
+                raw_dir = text.split(":", 1)[1].strip()
+                cand = Path(raw_dir)
+                git_dir = cand if cand.is_absolute() else (wp / cand).resolve()
+        except Exception:
+            return ""
+    if git_dir is None:
+        return ""
+    head_file = git_dir / "HEAD"
+    if not head_file.is_file():
+        return ""
+    try:
+        head = head_file.read_text(encoding="utf-8", errors="ignore").strip()
+        if head.startswith("ref: refs/heads/"):
+            return head[len("ref: refs/heads/"):]
+        if head.startswith("ref: "):
+            return head[len("ref: "):].split("/")[-1]
+        if len(head) >= 7:
+            return head[:7]
+    except Exception:
+        return ""
+    return ""
+
+
+def decode_workspace_info(workspace_uris_raw: str) -> dict[str, Any]:
+    uris: list[str] = []
+    if workspace_uris_raw:
+        try:
+            parsed = json.loads(workspace_uris_raw)
+            if isinstance(parsed, list):
+                uris = [str(u) for u in parsed if u]
+        except Exception:
+            if workspace_uris_raw.startswith("file://"):
+                uris = [workspace_uris_raw]
+
+    workspace_path = ""
+    if uris:
+        first = uris[0]
+        if first.startswith("file://"):
+            p = urllib.parse.urlparse(first)
+            workspace_path = urllib.parse.unquote(p.path)
+        else:
+            workspace_path = first
+
+    if workspace_path.endswith("/") and len(workspace_path) > 1:
+        workspace_path = workspace_path.rstrip("/")
+
+    exists = bool(workspace_path and Path(workspace_path).exists())
+    display = collapse_home(workspace_path) if workspace_path else ""
+    project_name = Path(workspace_path).name if workspace_path else "(no workspace)"
+    git_branch = read_git_branch(workspace_path) if exists else ""
+
+    return {
+        "workspace_uris": uris,
+        "workspace_path": workspace_path,
+        "workspace_display": display,
+        "project_name": project_name,
+        "workspace_exists": exists,
+        "git_branch": git_branch,
+    }
+
+
+def _unescape_pbtxt(s: str) -> str:
+    return (
+        s.replace('\\"', '"')
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\\\", "\\")
+    )
+
+
+def parse_pbtxt(path: Path) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if not path.is_file():
+        return out
+    try:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return out
+    for key, rx in PBTXT_STRING_RE.items():
+        m = rx.search(text)
+        if m:
+            out[key] = _unescape_pbtxt(m.group(1))
+    for key, rx in PBTXT_BOOL_RE.items():
+        m = rx.search(text)
+        if m:
+            out[key] = m.group(1) == "true"
+    tags = [_unescape_pbtxt(m.group(1)) for m in PBTXT_TAG_RE.finditer(text)]
+    if tags:
+        out["tags"] = tags
+    m_view = PBTXT_VIEW_TIME_RE.search(text)
+    if m_view:
+        out["last_user_view_ts"] = float(m_view.group(1))
+    return out
+
+
+# ── SQLite Summaries Reader ──────────────────────────────────────────────────
+
+
+def read_summaries_db(
+    db_path: Path, origin: str
+) -> tuple[dict[str, dict[str, Any]], list[tuple[str, str]]]:
+    rows: dict[str, dict[str, Any]] = {}
+    parent_edges: list[tuple[str, str]] = []
+    if not db_path.is_file():
+        return rows, parent_edges
+    uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+        conn.row_factory = sqlite3.Row
+        tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        if "conversation_summaries" in tables:
+            cols = {
+                r[1]
+                for r in conn.execute(
+                    "PRAGMA table_info(conversation_summaries)"
+                ).fetchall()
+            }
+            want = [
+                c
+                for c in (
+                    "conversation_id",
+                    "title",
+                    "preview",
+                    "step_count",
+                    "last_modified_time",
+                    "workspace_uris",
+                    "status",
+                    "source",
+                    "project_id",
+                    "agent_name",
+                    "parent_conversation_id",
+                    "nesting_depth",
+                    "not_fully_idle",
+                    "killed",
+                    "last_user_input_time",
+                    "group_id",
+                )
+                if c in cols
+            ]
+            if "conversation_id" in want:
+                sql = f"SELECT {', '.join(want)} FROM conversation_summaries"
+                for r in conn.execute(sql):
+                    d = dict(r)
+                    cid = str(d.get("conversation_id") or "").strip()
+                    if not cid:
+                        continue
+                    d["origin"] = origin
+                    d["last_modified_ts"] = parse_iso_ts(d.get("last_modified_time"))
+                    d["last_user_input_ts"] = parse_iso_ts(d.get("last_user_input_time"))
+                    rows[cid] = d
+                    parent_id = str(d.get("parent_conversation_id") or "").strip()
+                    if parent_id and parent_id != cid:
+                        parent_edges.append((parent_id, cid))
+        if "conversation_parents" in tables:
+            for r in conn.execute(
+                "SELECT conversation_id, parent_id FROM conversation_parents"
+            ):
+                cid = str(r[0] or "").strip()
+                pid = str(r[1] or "").strip()
+                if cid and pid and cid != pid:
+                    parent_edges.append((pid, cid))
+    except sqlite3.Error:
+        pass
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return rows, parent_edges
+
+
+# ── Transcript Parser & Heuristics ───────────────────────────────────────────
+
+
+def _extract_heuristic_done(
+    title: str,
+    first_prompt: str,
+    last_reply: str,
+    artifacts: list[str],
+    user_turns: int,
+) -> list[str]:
+    done: list[str] = []
+    if last_reply:
+        lines = [ln.strip() for ln in last_reply.splitlines() if ln.strip()]
+        for ln in lines:
+            # Skip markdown headings/tables/code fences
+            if ln.startswith(("```", "|", "---", "===")):
+                continue
+            cleaned = re.sub(r"^#{1,6}\s+", "", ln)
+            cleaned = re.sub(r"^[-*]\s+(\[[xX]\]\s+)?", "", cleaned)
+            cleaned = cleaned.strip()
+            if len(cleaned) < 12:
+                continue
+            if cleaned.endswith("?") and len(done) > 0:
+                continue
+            done.append(truncate(cleaned, 160))
+            if len(done) >= 3:
+                break
+    if not done and first_prompt:
+        done.append(f"Started: {truncate(first_prompt, 140)} ({user_turns} user turns)")
+    if artifacts:
+        done.append(f"Artifacts: {', '.join(artifacts[:4])}" + ("…" if len(artifacts) > 4 else ""))
+    if not done and title:
+        done.append(f"Session recorded: {title}")
+    return done
+
+
+def _extract_heuristic_remaining(last_reply: str, artifact_paths: list[Path]) -> list[str]:
+    items: list[str] = []
+    seen: set[str] = set()
+
+    def add(raw: str) -> None:
+        cleaned = truncate(re.sub(r"\s+", " ", raw.strip()), 160)
+        key = cleaned.lower()
+        if len(cleaned) >= 8 and key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+
+    if last_reply:
+        for m in UNCHECKED_BOX_RE.finditer(last_reply):
+            add(m.group(1))
+            if len(items) >= 6:
+                return items
+        # Trailing question lines aimed at the user
+        tail_lines = [ln.strip() for ln in last_reply.splitlines() if ln.strip()][-6:]
+        for ln in tail_lines:
+            if ln.endswith("?") and not ln.startswith("```"):
+                add(re.sub(r"^[-*]\s+", "", ln))
+                if len(items) >= 6:
+                    return items
+
+    for ap in artifact_paths[:4]:
+        if ap.suffix.lower() != ".md" or not ap.is_file():
+            continue
+        try:
+            text = ap.read_text(encoding="utf-8", errors="ignore")[:16384]
+        except Exception:
+            continue
+        for m in UNCHECKED_BOX_RE.finditer(text):
+            add(m.group(1))
+            if len(items) >= 6:
+                return items
+    return items
+
+
+def parse_transcript_metrics(
+    transcript_path: Path,
+    rates_map: dict[str, tuple[float, float, float]],
+    cache: dict[str, Any],
+    cache_dirty: list[bool],
+) -> dict[str, Any]:
+    st = transcript_path.stat()
+    cache_key = str(transcript_path)
+    cached_entry = cache["entries"].get(cache_key)
+    if (
+        isinstance(cached_entry, dict)
+        and cached_entry.get("mtime_ns") == st.st_mtime_ns
+        and cached_entry.get("size") == st.st_size
+    ):
+        return cached_entry["data"]
+
+    user_turns = 0
+    model_turns = 0
+    total_steps = 0
+    tool_calls = 0
+    inp_total = 0
+    cached_total = 0
+    out_total = 0
+    cost_total = 0.0
+    saved_total = 0.0
+    unpriced_models: set[str] = set()
+    models_used: dict[str, int] = defaultdict(int)
+    last_model = ""
+    last_context_tokens = 0
+    first_ts = 0.0
+    last_ts = 0.0
+
+    first_user_prompt = ""
+    last_user_prompt = ""
+    last_assistant_reply = ""
+    user_prompts_preview: list[str] = []
+    recent_turns: list[dict[str, str]] = []
+    auto_refs: list[dict[str, str]] = []
+    auto_mentions: list[str] = []
+    seen_refs: set[tuple[str, str]] = set()
+    seen_mentions: set[str] = set()
+
+    with open(transcript_path, "r", encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(d, dict):
+                continue
+
+            total_steps += 1
+            step_type = str(d.get("type") or "")
+            source = str(d.get("source") or "")
+            ts = parse_iso_ts(d.get("created_at"))
+            if ts > 0:
+                if first_ts == 0.0 or ts < first_ts:
+                    first_ts = ts
+                if ts > last_ts:
+                    last_ts = ts
+
+            if step_type == "USER_INPUT" and source == "USER_EXPLICIT":
+                user_turns += 1
+                raw_content = str(d.get("content") or "")
+                cleaned = clean_user_prompt(raw_content)
+                if cleaned:
+                    if not first_user_prompt:
+                        first_user_prompt = cleaned[:1500]
+                    last_user_prompt = cleaned[:1500]
+                    if len(user_prompts_preview) < 12:
+                        user_prompts_preview.append(truncate(cleaned, 280))
+                    recent_turns.append({
+                        "role": "user",
+                        "created_at": str(d.get("created_at") or ""),
+                        "text": truncate(cleaned, 600),
+                    })
+                for m in AGY_REF_RE.finditer(raw_content):
+                    ref_id = m.group(1).lower()
+                    ref_kind = (m.group(2) or "handoff").lower()
+                    if ref_kind not in VALID_EDGE_KINDS:
+                        ref_kind = "handoff"
+                    key = (ref_id, ref_kind)
+                    if key not in seen_refs:
+                        seen_refs.add(key)
+                        auto_refs.append({"from": ref_id, "kind": ref_kind})
+                for m in CONVERSATION_URI_RE.finditer(raw_content):
+                    mid = m.group(1).lower()
+                    if mid not in seen_mentions:
+                        seen_mentions.add(mid)
+                        auto_mentions.append(mid)
+
+            elif step_type == "PLANNER_RESPONSE":
+                model_turns += 1
+                tc = d.get("tool_calls")
+                if isinstance(tc, list):
+                    tool_calls += len(tc)
+                content = clean_assistant_text(str(d.get("content") or ""))
+                if content:
+                    last_assistant_reply = content[:2500]
+                    recent_turns.append({
+                        "role": "assistant",
+                        "created_at": str(d.get("created_at") or ""),
+                        "text": truncate(content, 600),
+                    })
+                    for m in CONVERSATION_URI_RE.finditer(content):
+                        mid = m.group(1).lower()
+                        if mid not in seen_mentions:
+                            seen_mentions.add(mid)
+                            auto_mentions.append(mid)
+
+            inp = int(d.get("input_tokens") or 0)
+            out = int(d.get("output_tokens") or 0)
+            cached = int(d.get("cache_read_tokens") or 0)
+            if inp or out or cached:
+                model_name = str(d.get("model") or "unknown")
+                base_model = normalize_model_name(model_name)
+                models_used[base_model] += 1
+                last_model = model_name
+                last_context_tokens = inp + cached
+                inp_total += inp
+                out_total += out
+                cached_total += cached
+                t_cost, t_saved, priced = calc_cost(rates_map, model_name, inp, out, cached)
+                cost_total += t_cost
+                saved_total += t_saved
+                if not priced and base_model != "unknown":
+                    unpriced_models.add(base_model)
+
+    prompt_total = inp_total + cached_total
+    cache_hit_pct = round((cached_total / prompt_total) * 100, 1) if prompt_total > 0 else 0.0
+    stripped_first = first_user_prompt.lstrip()
+    is_internal_digest = any(
+        stripped_first.startswith(marker) for marker in INTERNAL_AUTOMATION_MARKERS
+    )
+
+    data = {
+        "user_turns": user_turns,
+        "model_turns": model_turns,
+        "total_steps": total_steps,
+        "tool_calls": tool_calls,
+        "input_tokens": inp_total,
+        "cache_read_tokens": cached_total,
+        "output_tokens": out_total,
+        "total_tokens": inp_total + cached_total + out_total,
+        "cache_hit_pct": cache_hit_pct,
+        "est_cost_usd": round(cost_total, 4),
+        "cache_saved_usd": round(saved_total, 4),
+        "unpriced_models": sorted(unpriced_models),
+        "models_used": dict(models_used),
+        "last_model": last_model,
+        "last_context_tokens": last_context_tokens,
+        "first_ts": first_ts,
+        "last_ts": last_ts or st.st_mtime,
+        "first_user_prompt": first_user_prompt,
+        "last_user_prompt": last_user_prompt,
+        "last_assistant_reply": last_assistant_reply,
+        "user_prompts_preview": user_prompts_preview,
+        "recent_turns": recent_turns[-8:],
+        "auto_refs": auto_refs,
+        "auto_mentions": auto_mentions,
+        "is_internal_digest": is_internal_digest,
+        "source_mtime_ns": st.st_mtime_ns,
+    }
+    cache["entries"][cache_key] = {
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "data": data,
+    }
+    cache_dirty[0] = True
+    return data
+
+
+def _dir_size(root: Path) -> int:
+    total = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                try:
+                    if not os.path.islink(fp):
+                        total += os.path.getsize(fp)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
+def measure_disk_and_artifacts(
+    conv_id: str, data_dirs: list[tuple[str, Path]]
+) -> tuple[int, list[str], list[Path]]:
+    total_bytes = 0
+    artifacts: list[str] = []
+    artifact_paths: list[Path] = []
+    seen_art: set[str] = set()
+    skip_names = {".system_generated", ".user_uploaded", "scratch", ".DS_Store"}
+
+    for _origin, d in data_dirs:
+        convs_dir = d / "conversations"
+        for ext in (".db", ".db-wal", ".db-shm", ".pb"):
+            fp = convs_dir / f"{conv_id}{ext}"
+            if fp.is_file():
+                try:
+                    total_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+        brain_dir = d / "brain" / conv_id
+        if brain_dir.is_dir():
+            total_bytes += _dir_size(brain_dir)
+            try:
+                for entry in sorted(brain_dir.iterdir()):
+                    if entry.name in skip_names or entry.name.startswith("task-"):
+                        continue
+                    if entry.is_file() and entry.name not in seen_art:
+                        seen_art.add(entry.name)
+                        artifacts.append(entry.name)
+                        artifact_paths.append(entry)
+            except OSError:
+                pass
+    return total_bytes, artifacts, artifact_paths
+
+
+# ── Aggregation Engine ───────────────────────────────────────────────────────
+
+
+def _find_transcript(conv_id: str, data_dirs: list[tuple[str, Path]]) -> Path | None:
+    best: tuple[float, Path] | None = None
+    for _origin, d in data_dirs:
+        logs = d / "brain" / conv_id / ".system_generated" / "logs"
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            cand = logs / name
+            if cand.is_file():
+                try:
+                    mt = cand.stat().st_mtime
+                except OSError:
+                    continue
+                if best is None or mt > best[0]:
+                    best = (mt, cand)
+                break
+    return best[1] if best else None
+
+
+def resolve_edge_id(raw_id: str, all_ids: set[str]) -> str:
+    rid = raw_id.strip().lower()
+    if rid in all_ids:
+        return rid
+    matches = [cid for cid in all_ids if cid.lower().startswith(rid)]
+    if len(matches) == 1:
+        return matches[0]
+    return raw_id
+
+
+def load_dataset(
+    include_desktop: bool | None = None,
+    store: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    rates_map, rates_source = load_pricing()
+    if store is None:
+        store = load_store()
+    use_desktop = (
+        bool(store["settings"].get("include_desktop", True))
+        if include_desktop is None
+        else include_desktop
+    )
+    data_dirs = get_data_dirs(include_desktop=use_desktop)
+    cache = load_metrics_cache(rates_source)
+    cache_dirty = [False]
+    eng_log_state = load_eng_log_state()
+
+    merged: dict[str, dict[str, Any]] = {}
+    native_parent_pairs: list[tuple[str, str]] = []
+
+    # 1. Read SQLite DBs (CLI first, then desktop)
+    for origin, d in data_dirs:
+        db_rows, parent_pairs = read_summaries_db(d / "conversation_summaries.db", origin)
+        native_parent_pairs.extend(parent_pairs)
+        for cid, row in db_rows.items():
+            existing = merged.get(cid)
+            if existing is None:
+                row["origins"] = [origin]
+                merged[cid] = row
+            else:
+                if origin not in existing["origins"]:
+                    existing["origins"].append(origin)
+                # Fill missing fields from secondary DB
+                for field in ("title", "preview", "workspace_uris", "project_id", "agent_name", "parent_conversation_id", "group_id"):
+                    if not existing.get(field) and row.get(field):
+                        existing[field] = row[field]
+                if row.get("last_modified_ts", 0) > existing.get("last_modified_ts", 0):
+                    existing["last_modified_ts"] = row["last_modified_ts"]
+                    existing["last_modified_time"] = row.get("last_modified_time", "")
+                if int(row.get("step_count") or 0) > int(existing.get("step_count") or 0):
+                    existing["step_count"] = row["step_count"]
+                if row.get("status") == "CASCADE_RUN_STATUS_RUNNING" or row.get("not_fully_idle"):
+                    existing["status"] = row.get("status", existing.get("status", ""))
+                    existing["not_fully_idle"] = row.get("not_fully_idle", 0)
+
+    # 2. Discover orphaned brain/<id> directories
+    for origin, d in data_dirs:
+        brain_root = d / "brain"
+        if not brain_root.is_dir():
+            continue
+        for entry in brain_root.iterdir():
+            if not entry.is_dir() or not UUID_DIR_RE.match(entry.name):
+                continue
+            cid = entry.name
+            if cid not in merged:
+                merged[cid] = {
+                    "conversation_id": cid,
+                    "title": "",
+                    "preview": "",
+                    "step_count": 0,
+                    "last_modified_time": "",
+                    "last_modified_ts": entry.stat().st_mtime,
+                    "workspace_uris": "",
+                    "status": "",
+                    "source": "",
+                    "project_id": "",
+                    "agent_name": "",
+                    "parent_conversation_id": "",
+                    "nesting_depth": 0,
+                    "not_fully_idle": 0,
+                    "killed": 0,
+                    "last_user_input_ts": 0.0,
+                    "group_id": "",
+                    "origins": [origin],
+                }
+            elif origin not in merged[cid]["origins"]:
+                merged[cid]["origins"].append(origin)
+
+    # 3. Ensure manually referenced IDs in store aren't lost silently if on disk
+    all_ids = set(merged.keys())
+    now = time.time()
+
+    conversations: dict[str, dict[str, Any]] = {}
+    edge_map: dict[tuple[str, str, str], dict[str, Any]] = {}
+
+    def add_edge(
+        from_id: str,
+        to_id: str,
+        kind: str,
+        source: str,
+        label: str = "",
+        edge_id: str = "",
+        created_at: str = "",
+    ) -> None:
+        if not from_id or not to_id or from_id == to_id:
+            return
+        key = (from_id, to_id, kind)
+        existing = edge_map.get(key)
+        if existing is not None:
+            if EDGE_SOURCE_PRIORITY.get(source, 0) <= EDGE_SOURCE_PRIORITY.get(
+                existing["source"], 0
+            ):
+                return
+        edge_map[key] = {
+            "id": edge_id or hashlib.sha1(f"{from_id}:{to_id}:{kind}".encode()).hexdigest()[:8],
+            "from": from_id,
+            "to": to_id,
+            "kind": kind if kind in VALID_EDGE_KINDS else "relates",
+            "label": label,
+            "source": source,
+            "created_at": created_at,
+        }
+
+    # Native parent edges
+    for pid, cid in native_parent_pairs:
+        add_edge(pid, cid, "spawned", "native", "spawned")
+
+    # 4. Assemble full conversation records
+    for cid, row in merged.items():
+        # Merge annotations (CLI wins over desktop on conflicts)
+        ann: dict[str, Any] = {}
+        for _origin, d in reversed(data_dirs):
+            ann.update(parse_pbtxt(d / "annotations" / f"{cid}.pbtxt"))
+
+        ws = decode_workspace_info(str(row.get("workspace_uris") or ""))
+        disk_bytes, artifacts, artifact_paths = measure_disk_and_artifacts(cid, data_dirs)
+
+        t_path = _find_transcript(cid, data_dirs)
+        if t_path is not None:
+            metrics = parse_transcript_metrics(t_path, rates_map, cache, cache_dirty)
+        else:
+            metrics = {
+                "user_turns": 0,
+                "model_turns": 0,
+                "total_steps": int(row.get("step_count") or 0),
+                "tool_calls": 0,
+                "input_tokens": 0,
+                "cache_read_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "cache_hit_pct": 0.0,
+                "est_cost_usd": 0.0,
+                "cache_saved_usd": 0.0,
+                "unpriced_models": [],
+                "models_used": {},
+                "last_model": "",
+                "last_context_tokens": 0,
+                "first_ts": 0.0,
+                "last_ts": float(row.get("last_modified_ts") or 0.0),
+                "first_user_prompt": "",
+                "last_user_prompt": "",
+                "last_assistant_reply": "",
+                "user_prompts_preview": [],
+                "recent_turns": [],
+                "auto_refs": [],
+                "auto_mentions": [],
+                "is_internal_digest": False,
+                "source_mtime_ns": 0,
+            }
+
+        # Auto-discovered edges from transcript
+        for ref in metrics["auto_refs"]:
+            src = resolve_edge_id(ref["from"], all_ids)
+            if src in all_ids:
+                add_edge(src, cid, ref["kind"], "auto-ref", ref["kind"])
+        for mention in metrics["auto_mentions"]:
+            tgt = resolve_edge_id(mention, all_ids)
+            if tgt in all_ids:
+                add_edge(cid, tgt, "relates", "auto-mention", "mentions")
+
+        # User metadata from store.json
+        u_entry = store["conversations"].get(cid) or {}
+        manual_status = u_entry.get("status")
+        priority = u_entry.get("priority") or "normal"
+        manual_summary = str(u_entry.get("summary") or "")
+        notes = str(u_entry.get("notes") or "")
+        manual_tags = list(u_entry.get("tags") or [])
+        next_items = list(u_entry.get("next") or [])
+
+        # Combine annotation tags + manual tags
+        tags: list[str] = []
+        for t in list(ann.get("tags") or []) + manual_tags:
+            ts = str(t).strip()
+            if ts and ts not in tags:
+                tags.append(ts)
+
+        title = (
+            str(row.get("title") or "").strip()
+            or str(ann.get("title") or "").strip()
+            or (truncate(metrics["first_user_prompt"], 64) if metrics["first_user_prompt"] else "")
+            or "(untitled)"
+        )
+
+        # Effective modified timestamp
+        last_mod_ts = max(
+            float(row.get("last_modified_ts") or 0.0),
+            float(metrics.get("last_ts") or 0.0),
+        )
+        step_count = max(int(row.get("step_count") or 0), int(metrics["total_steps"]))
+
+        # Digest freshness
+        digest = store["digests"].get(cid)
+        if isinstance(digest, dict) and digest.get("one_liner"):
+            src_mt = int(metrics.get("source_mtime_ns") or 0)
+            d_mt = int(digest.get("source_mtime") or 0)
+            d_steps = int(digest.get("step_count") or 0)
+            if (src_mt and d_mt == src_mt) or (d_mt == 0 and d_steps == step_count):
+                digest_state = "fresh"
+            else:
+                digest_state = "stale"
+        else:
+            digest = None
+            digest_state = "none"
+
+        heuristic_done = _extract_heuristic_done(
+            title,
+            metrics["first_user_prompt"],
+            metrics["last_assistant_reply"],
+            artifacts,
+            metrics["user_turns"],
+        )
+        heuristic_remaining = _extract_heuristic_remaining(
+            metrics["last_assistant_reply"], artifact_paths
+        )
+
+        open_next_count = sum(1 for item in next_items if not item.get("done"))
+
+        # Status precedence
+        is_running = (
+            str(row.get("status") or "") == "CASCADE_RUN_STATUS_RUNNING"
+            or bool(row.get("not_fully_idle"))
+        )
+        is_ann_archived = bool(ann.get("archived"))
+        if is_running:
+            eff_status = "running"
+            status_source = "live"
+        elif manual_status in VALID_STATUSES:
+            eff_status = str(manual_status)
+            status_source = "manual"
+        elif is_ann_archived:
+            eff_status = "archived"
+            status_source = "annotation"
+        elif digest and digest_state == "fresh" and digest.get("suggested_status") in VALID_STATUSES:
+            eff_status = str(digest["suggested_status"])
+            status_source = "digest"
+        else:
+            age_secs = (now - last_mod_ts) if last_mod_ts > 0 else float("inf")
+            if age_secs < 48 * 3600:
+                eff_status = "active"
+            elif open_next_count > 0 or heuristic_remaining:
+                eff_status = "waiting"
+            else:
+                eff_status = "paused"
+            status_source = "inferred"
+
+        is_empty = step_count == 0 and metrics["total_tokens"] == 0 and not metrics["first_user_prompt"]
+
+        # Best single-line summary
+        one_liner = (
+            manual_summary
+            or (digest["one_liner"] if digest else "")
+            or (heuristic_done[0] if heuristic_done else "")
+            or str(row.get("preview") or "").strip()
+        )
+
+        conversations[cid] = {
+            "id": cid,
+            "short_id": short_id(cid),
+            "title": title,
+            "origins": row["origins"],
+            "project_id": str(row.get("project_id") or ""),
+            "agent_name": str(row.get("agent_name") or ""),
+            "group_id": str(row.get("group_id") or ""),
+            "pinned": bool(ann.get("pinned")),
+            "starred": bool(ann.get("starred")),
+            "marked_as_unread": bool(ann.get("marked_as_unread")),
+            "plan_execute": bool(ann.get("plan_execute")),
+            "archived": eff_status == "archived",
+            "status": eff_status,
+            "status_source": status_source,
+            "priority": priority,
+            "tags": tags,
+            "summary": truncate(one_liner, 220),
+            "notes": notes,
+            "next": next_items,
+            "open_next_count": open_next_count,
+            "last_modified_ts": last_mod_ts,
+            "last_modified_iso": (
+                datetime.datetime.fromtimestamp(last_mod_ts, datetime.timezone.utc).isoformat()
+                if last_mod_ts > 0
+                else ""
+            ),
+            "age": fmt_age(last_mod_ts, now),
+            "step_count": step_count,
+            "user_turns": metrics["user_turns"],
+            "model_turns": metrics["model_turns"],
+            "tool_calls": metrics["tool_calls"],
+            "input_tokens": metrics["input_tokens"],
+            "cache_read_tokens": metrics["cache_read_tokens"],
+            "output_tokens": metrics["output_tokens"],
+            "total_tokens": metrics["total_tokens"],
+            "cache_hit_pct": metrics["cache_hit_pct"],
+            "est_cost_usd": metrics["est_cost_usd"],
+            "cache_saved_usd": metrics["cache_saved_usd"],
+            "unpriced_models": metrics["unpriced_models"],
+            "models_used": metrics["models_used"],
+            "last_model": metrics["last_model"],
+            "last_context_tokens": metrics["last_context_tokens"],
+            "context_pressure": (
+                "high"
+                if metrics["last_context_tokens"] >= CONTEXT_WARN_TOKENS
+                else ("medium" if metrics["last_context_tokens"] >= 80_000 else "low")
+            ),
+            "disk_bytes": disk_bytes,
+            "artifacts": artifacts,
+            "is_empty": is_empty,
+            "is_internal_digest": metrics["is_internal_digest"],
+            "transcript_path": str(t_path) if t_path else "",
+            "source_mtime_ns": metrics["source_mtime_ns"],
+            "digest": digest,
+            "digest_state": digest_state,
+            "heuristic_done": heuristic_done,
+            "heuristic_remaining": heuristic_remaining,
+            "first_user_prompt": metrics["first_user_prompt"],
+            "last_user_prompt": metrics["last_user_prompt"],
+            "last_assistant_reply": metrics["last_assistant_reply"],
+            "user_prompts_preview": metrics["user_prompts_preview"],
+            "recent_turns": metrics["recent_turns"],
+            "eng_log": build_conv_eng_log_info(cid, eng_log_state),
+            "in_degree": 0,
+            "out_degree": 0,
+            **ws,
+        }
+
+    # Engineering-log typed graph edges bridged via actor.conversation_id
+    if eng_log_state.get("available"):
+        entry_to_conv = {
+            eid: str((ent.get("actor") or {}).get("conversation_id") or "").strip()
+            for eid, ent in eng_log_state["entries_by_id"].items()
+        }
+        eng_rel_map = {
+            "supersedes": ("supersedes", False),
+            "spawns": ("spawned", False),
+            "builds_on": ("handoff", True),
+            "contradicts": ("relates", False),
+            "same_root_cause": ("relates", False),
+        }
+        for ent in eng_log_state["entries_by_id"].values():
+            src_cid = entry_to_conv.get(ent["id"], "")
+            if not src_cid or src_cid not in all_ids:
+                continue
+            for lnk in ent.get("links") or []:
+                if not isinstance(lnk, dict):
+                    continue
+                rel = str(lnk.get("rel") or "")
+                tgt_cid = entry_to_conv.get(str(lnk.get("target_id") or ""), "")
+                if not tgt_cid or tgt_cid not in all_ids or src_cid == tgt_cid:
+                    continue
+                mapped = eng_rel_map.get(rel)
+                if not mapped:
+                    continue
+                edge_kind, flip = mapped
+                f_cid, t_cid = (tgt_cid, src_cid) if flip else (src_cid, tgt_cid)
+                add_edge(f_cid, t_cid, edge_kind, "eng-log", rel)
+
+    # Manual edges from store.json
+    for e in store.get("edges") or []:
+        if not isinstance(e, dict):
+            continue
+        f_id = resolve_edge_id(str(e.get("from") or ""), all_ids)
+        t_id = resolve_edge_id(str(e.get("to") or ""), all_ids)
+        add_edge(
+            f_id,
+            t_id,
+            str(e.get("kind") or "relates"),
+            "manual",
+            str(e.get("label") or ""),
+            str(e.get("id") or ""),
+            str(e.get("created_at") or ""),
+        )
+
+    edges = sorted(edge_map.values(), key=lambda x: (x["from"], x["to"], x["kind"]))
+    for e in edges:
+        if e["from"] in conversations:
+            conversations[e["from"]]["out_degree"] += 1
+        if e["to"] in conversations:
+            conversations[e["to"]]["in_degree"] += 1
+
+    if cache_dirty[0]:
+        save_metrics_cache(cache)
+
+    return {
+        "conversations": conversations,
+        "edges": edges,
+        "rates_map": rates_map,
+        "rates_source": rates_source,
+        "store": store,
+        "data_dirs": [str(d) for _o, d in data_dirs],
+        "eng_log": eng_log_state,
+    }
+
+
+def resolve_conv_id(query: str, conversations: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    q = query.strip().lower()
+    if not q:
+        raise ValueError("Conversation ID cannot be empty.")
+    for cid, conv in conversations.items():
+        if cid.lower() == q:
+            return conv
+    matches = [conv for cid, conv in conversations.items() if cid.lower().startswith(q)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        preview = ", ".join(f"{m['short_id']} ({truncate(m['title'], 28)})" for m in matches[:5])
+        raise ValueError(f"Ambiguous ID '{query}' matches {len(matches)} conversations: {preview}")
+    raise ValueError(f"No conversation found matching '{query}'.")
+
+
+def filter_conversations(
+    conversations: dict[str, dict[str, Any]],
+    *,
+    project: str | None = None,
+    directory: str | None = None,
+    status: str | None = None,
+    tag: str | None = None,
+    model: str | None = None,
+    has_next: bool = False,
+    stale_digest: bool = False,
+    eng_log_status: str | None = None,
+    include_all: bool = False,
+    include_internal: bool = False,
+    sort_by: str = "age",
+) -> list[dict[str, Any]]:
+    items = list(conversations.values())
+    dir_norm = str(Path(directory).expanduser().resolve()) if directory else ""
+
+    out: list[dict[str, Any]] = []
+    for c in items:
+        if c["is_internal_digest"] and not include_internal:
+            continue
+        if not include_all:
+            if c["archived"] and status != "archived":
+                continue
+            if c["is_empty"] and not c["notes"] and c["open_next_count"] == 0:
+                continue
+        if project:
+            pq = project.lower()
+            if pq not in c["project_name"].lower() and pq not in c["workspace_display"].lower():
+                continue
+        if dir_norm:
+            wp = c["workspace_path"]
+            if not wp:
+                continue
+            wp_norm = str(Path(wp).resolve()) if Path(wp).exists() else wp
+            if wp_norm != dir_norm and not wp_norm.startswith(dir_norm + os.sep):
+                continue
+        if status:
+            want = {s.strip().lower() for s in status.split(",") if s.strip()}
+            if c["status"].lower() not in want:
+                continue
+        if tag:
+            tq = tag.lower().lstrip("#")
+            if not any(tq == t.lower().lstrip("#") for t in c["tags"]):
+                continue
+        if model:
+            mq = model.lower()
+            if not any(mq in m.lower() for m in c["models_used"]):
+                continue
+        if has_next and c["open_next_count"] == 0:
+            continue
+        if stale_digest and c["digest_state"] == "fresh":
+            continue
+        if eng_log_status:
+            el = c.get("eng_log")
+            if not el or el.get("status", "").lower() != eng_log_status.lower():
+                continue
+        out.append(c)
+
+    key_funcs = {
+        "age": lambda x: (x["last_modified_ts"], x["title"]),
+        "cost": lambda x: (x["est_cost_usd"], x["last_modified_ts"]),
+        "tokens": lambda x: (x["total_tokens"], x["last_modified_ts"]),
+        "turns": lambda x: (x["user_turns"], x["step_count"]),
+        "context": lambda x: (x["last_context_tokens"], x["last_modified_ts"]),
+        "size": lambda x: (x["disk_bytes"], x["last_modified_ts"]),
+        "title": lambda x: x["title"].lower(),
+    }
+    reverse = sort_by != "title"
+    out.sort(key=key_funcs.get(sort_by, key_funcs["age"]), reverse=reverse)
+    return out
+
+
+# ── Slim Serialization for JSON/UI ───────────────────────────────────────────
+
+
+def conv_summary_json(c: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": c["id"],
+        "short_id": c["short_id"],
+        "title": c["title"],
+        "origins": c["origins"],
+        "project_name": c["project_name"],
+        "workspace_path": c["workspace_path"],
+        "workspace_display": c["workspace_display"],
+        "workspace_exists": c["workspace_exists"],
+        "git_branch": c["git_branch"],
+        "pinned": c["pinned"],
+        "starred": c["starred"],
+        "archived": c["archived"],
+        "status": c["status"],
+        "status_source": c["status_source"],
+        "priority": c["priority"],
+        "tags": c["tags"],
+        "summary": c["summary"],
+        "notes": c["notes"],
+        "next": c["next"],
+        "open_next_count": c["open_next_count"],
+        "last_modified_ts": c["last_modified_ts"],
+        "last_modified_iso": c["last_modified_iso"],
+        "age": c["age"],
+        "step_count": c["step_count"],
+        "user_turns": c["user_turns"],
+        "model_turns": c["model_turns"],
+        "tool_calls": c["tool_calls"],
+        "input_tokens": c["input_tokens"],
+        "cache_read_tokens": c["cache_read_tokens"],
+        "output_tokens": c["output_tokens"],
+        "total_tokens": c["total_tokens"],
+        "cache_hit_pct": c["cache_hit_pct"],
+        "est_cost_usd": c["est_cost_usd"],
+        "cache_saved_usd": c["cache_saved_usd"],
+        "unpriced_models": c["unpriced_models"],
+        "models_used": c["models_used"],
+        "last_model": c["last_model"],
+        "last_context_tokens": c["last_context_tokens"],
+        "context_pressure": c["context_pressure"],
+        "disk_bytes": c["disk_bytes"],
+        "artifacts": c["artifacts"],
+        "is_empty": c["is_empty"],
+        "digest": c["digest"],
+        "digest_state": c["digest_state"],
+        "heuristic_done": c["heuristic_done"],
+        "heuristic_remaining": c["heuristic_remaining"],
+        "eng_log": c.get("eng_log"),
+        "in_degree": c["in_degree"],
+        "out_degree": c["out_degree"],
+    }
+
+
+def conv_detail_json(c: dict[str, Any], edges: list[dict[str, Any]]) -> dict[str, Any]:
+    out = conv_summary_json(c)
+    out.update({
+        "first_user_prompt": c["first_user_prompt"],
+        "last_user_prompt": c["last_user_prompt"],
+        "last_assistant_reply": c["last_assistant_reply"],
+        "recent_turns": c["recent_turns"],
+        "incoming": [e for e in edges if e["to"] == c["id"]],
+        "outgoing": [e for e in edges if e["from"] == c["id"]],
+        "resume_command": build_resume_command(c),
+    })
+    return out
+
+
+# ── Brief & Command Builders ─────────────────────────────────────────────────
+
+
+def build_resume_command(
+    conv: dict[str, Any],
+    model: str | None = None,
+    effort: str | None = None,
+    mode: str | None = None,
+) -> str:
+    parts: list[str] = []
+    if conv.get("workspace_path") and conv.get("workspace_exists"):
+        parts.append(f"cd {shlex.quote(conv['workspace_path'])}")
+    agy_cmd = ["agy", "-r", conv["id"]]
+    if model:
+        agy_cmd.extend(["--model", model])
+    if effort:
+        agy_cmd.extend(["--effort", effort])
+    if mode:
+        agy_cmd.extend(["--mode", mode])
+    parts.append(shlex.join(agy_cmd))
+    return " && ".join(parts)
+
+
+def _collect_eng_log_brief_context(
+    conv: dict[str, Any], eng_log_state: dict[str, Any] | None
+) -> tuple[list[str], list[str], list[str]]:
+    if not eng_log_state or not eng_log_state.get("available"):
+        return [], [], []
+    candidates: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    own_ent = eng_log_state["entries_by_conv"].get(conv["id"])
+    if own_ent is not None:
+        candidates.append(own_ent)
+        seen_ids.add(own_ent["id"])
+    proj_slug = _slugify_project(conv.get("project_name") or "")
+    for ent in (eng_log_state["entries_by_project"].get(proj_slug) or [])[:3]:
+        if ent["id"] not in seen_ids:
+            candidates.append(ent)
+            seen_ids.add(ent["id"])
+
+    traps: list[str] = []
+    revisions: list[str] = []
+    rules: list[str] = []
+    seen_txt: set[str] = set()
+    for ent in candidates:
+        for de in ent.get("dead_ends") or []:
+            if len(traps) >= 3:
+                break
+            if isinstance(de, dict):
+                why = str(de.get("why_failed") or de.get("hypothesis") or "").strip()
+                sig = str(de.get("error_signature") or "").strip()
+                txt = f"{why} ({sig})" if sig and why else (why or sig)
+            else:
+                txt = str(de).strip()
+            if txt and txt.lower() not in seen_txt:
+                seen_txt.add(txt.lower())
+                traps.append(f"[{ent['id']}] {truncate(txt, 160)}")
+        for br in ent.get("belief_revisions") or []:
+            if len(revisions) >= 2:
+                break
+            if isinstance(br, dict):
+                rm = str(br.get("revised_model") or "").strip()
+                if rm and rm.lower() not in seen_txt:
+                    seen_txt.add(rm.lower())
+                    revisions.append(f"[{ent['id']}] {truncate(rm, 160)}")
+        for rc in ent.get("rule_candidates") or []:
+            if len(rules) >= 3:
+                break
+            if isinstance(rc, dict) and str(rc.get("scope") or "").lower() == "repo":
+                rt = str(rc.get("rule") or "").strip()
+                if rt and rt.lower() not in seen_txt:
+                    seen_txt.add(rt.lower())
+                    rules.append(f"[{ent['id']}] {truncate(rt, 160)}")
+    return traps, revisions, rules
+
+
+def build_handoff_brief(
+    conv: dict[str, Any],
+    *,
+    kind: str = "handoff",
+    focus: str = "",
+    selected_next_indices: list[str] | None = None,
+    target_dir: str = "",
+    eng_log_state: dict[str, Any] | None = None,
+    include_eng_log: bool = True,
+) -> str:
+    header = f"[agy-ref:{conv['id']} kind:{kind}]"
+    lines = [
+        header,
+        f"# {'Branch' if kind == 'branch' else 'Handoff'}: {conv['title']}",
+        "",
+        f"- **Parent conversation:** `{conv['id']}` ({conv['project_name']})",
+    ]
+    ws = target_dir or conv.get("workspace_path") or ""
+    if ws:
+        branch_info = f" (branch: `{conv['git_branch']}`)" if conv.get("git_branch") else ""
+        lines.append(f"- **Workspace:** `{collapse_home(ws)}`{branch_info}")
+    if conv.get("last_model"):
+        lines.append(
+            f"- **Prior session:** {conv['user_turns']} user turns / {conv['step_count']} steps, "
+            f"{fmt_tok(conv['last_context_tokens'])} context, {conv['last_model']}"
+        )
+
+    lines.append("")
+    if focus:
+        lines.append("## Focus")
+        lines.append(focus.strip())
+        lines.append("")
+
+    # Context / Goal
+    digest = conv.get("digest")
+    if digest and digest.get("handoff_context"):
+        lines.append("## Context")
+        lines.append(digest["handoff_context"].strip())
+        lines.append("")
+    elif conv.get("first_user_prompt"):
+        lines.append("## Original Goal")
+        lines.append(truncate(conv["first_user_prompt"], 600))
+        lines.append("")
+
+    # What was done
+    done_items = (digest.get("what_was_done") if digest else None) or conv.get("heuristic_done") or []
+    if done_items:
+        lines.append("## What Was Done")
+        for item in done_items[:6]:
+            lines.append(f"- {item}")
+        lines.append("")
+
+    # Remaining / Open next
+    chosen_next: list[str] = []
+    all_next = conv.get("next") or []
+    if selected_next_indices:
+        for tok in selected_next_indices:
+            found = _find_next_item(all_next, tok)
+            if found:
+                chosen_next.append(found["text"])
+    else:
+        chosen_next = [n["text"] for n in all_next if not n.get("done")]
+
+    rem_items = (digest.get("whats_remaining") if digest else None) or conv.get("heuristic_remaining") or []
+    if chosen_next or rem_items:
+        lines.append("## Next / Remaining")
+        for item in chosen_next[:8]:
+            lines.append(f"- [ ] {item}")
+        for item in rem_items[:6]:
+            if item not in chosen_next:
+                lines.append(f"- [ ] {item}")
+        lines.append("")
+
+    if conv.get("artifacts"):
+        lines.append("## Reference Artifacts")
+        for a in conv["artifacts"][:6]:
+            lines.append(f"- `{a}`")
+        lines.append("")
+
+    if conv.get("notes"):
+        lines.append("## Notes")
+        lines.append(conv["notes"].strip())
+        lines.append("")
+
+    if include_eng_log and eng_log_state:
+        traps, revisions, rules = _collect_eng_log_brief_context(conv, eng_log_state)
+        if traps or revisions or rules:
+            lines.append("## Known Traps & Guardrails (engineering-log)")
+            for item in rules:
+                lines.append(f"- **Guardrail:** {item}")
+            for item in traps:
+                lines.append(f"- **Avoid:** {item}")
+            for item in revisions:
+                lines.append(f"- **Revised model:** {item}")
+            lines.append("")
+
+    lines.append("Please review this context and verify the current workspace state before proceeding.")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def build_launch_command(
+    brief: str,
+    *,
+    target_dir: str = "",
+    model: str | None = None,
+    effort: str | None = None,
+    mode: str | None = None,
+) -> str:
+    parts: list[str] = []
+    if target_dir and Path(target_dir).exists():
+        parts.append(f"cd {shlex.quote(target_dir)}")
+    agy_cmd = ["agy"]
+    if model:
+        agy_cmd.extend(["--model", model])
+    if effort:
+        agy_cmd.extend(["--effort", effort])
+    if mode:
+        agy_cmd.extend(["--mode", mode])
+    agy_cmd.extend(["-i", brief])
+    parts.append(shlex.join(agy_cmd))
+    return " && ".join(parts)
+
+
+# ── Next Item Helpers ────────────────────────────────────────────────────────
+
+
+def _find_next_item(items: list[dict[str, Any]], selector: str) -> dict[str, Any] | None:
+    sel = selector.strip()
+    if sel.isdigit():
+        idx = int(sel) - 1
+        if 0 <= idx < len(items):
+            return items[idx]
+    for item in items:
+        if item.get("id") == sel or str(item.get("id") or "").startswith(sel):
+            return item
+    return None
+
+
+# ── AI Digest Generator ──────────────────────────────────────────────────────
+
+
+def _extract_digest_input(conv: dict[str, Any]) -> str:
+    parts = [
+        INTERNAL_DIGEST_MARKER,
+        "Analyze this conversation transcript summary and return strictly matching JSON.",
+        "Be concise, concrete, and factual. Do not call any tools or modify any files.",
+        "",
+        f"Title: {conv['title']}",
+        f"Project: {conv['project_name']}",
+        f"Workspace: {conv['workspace_display'] or '(none)'}",
+        f"Git branch: {conv['git_branch'] or '(none)'}",
+        f"Turns: {conv['user_turns']} user / {conv['step_count']} total steps",
+    ]
+    if conv.get("artifacts"):
+        parts.append(f"Artifacts: {', '.join(conv['artifacts'][:8])}")
+    if conv.get("notes"):
+        parts.append(f"User notes: {truncate(conv['notes'], 400)}")
+    if conv.get("next"):
+        open_n = [n["text"] for n in conv["next"] if not n.get("done")]
+        if open_n:
+            parts.append("Tracked open next items:\n" + "\n".join(f"- {x}" for x in open_n[:8]))
+    if conv.get("first_user_prompt"):
+        parts.append(f"\nFirst user request:\n{truncate(conv['first_user_prompt'], 1200)}")
+    if conv.get("user_prompts_preview"):
+        parts.append("\nUser prompt timeline:")
+        for i, p in enumerate(conv["user_prompts_preview"][:10], 1):
+            parts.append(f"{i}. {p}")
+    if conv.get("recent_turns"):
+        parts.append("\nMost recent exchanges:")
+        for t in conv["recent_turns"][-6:]:
+            role = "User" if t["role"] == "user" else "Assistant"
+            parts.append(f"[{role}] {truncate(t['text'], 700)}")
+    elif conv.get("last_assistant_reply"):
+        parts.append(f"\nLast assistant reply:\n{truncate(conv['last_assistant_reply'], 1800)}")
+    return "\n".join(parts)[:10_000]
+
+
+def _parse_agy_print_json(stdout: str) -> tuple[dict[str, Any], str]:
+    raw = json.loads(stdout)
+    ephemeral_id = ""
+    if isinstance(raw, dict):
+        for k in ("conversation_id", "conversationId", "session_id", "sessionId"):
+            if raw.get(k):
+                ephemeral_id = str(raw[k])
+                break
+        for k in ("structured_output", "structuredOutput", "result", "response", "text", "content"):
+            val = raw.get(k)
+            if isinstance(val, dict) and "one_liner" in val:
+                return val, ephemeral_id
+            if isinstance(val, str) and val.strip():
+                text = val.strip()
+                if text.startswith("```"):
+                    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and "one_liner" in parsed:
+                        return parsed, ephemeral_id
+                except Exception:
+                    m = re.search(r"\{.*\}", text, re.DOTALL)
+                    if m:
+                        parsed = json.loads(m.group(0))
+                        if isinstance(parsed, dict) and "one_liner" in parsed:
+                            return parsed, ephemeral_id
+        if "one_liner" in raw:
+            return raw, ephemeral_id
+    raise ValueError("Could not parse structured digest JSON from agy output.")
+
+
+def run_digest_for_conv(
+    conv: dict[str, Any],
+    store: dict[str, Any],
+    *,
+    model: str | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    chosen_model = model or store["settings"].get("digest_model") or "gemini-4-hydrogen-low"
+    prompt_text = _extract_digest_input(conv)
+    if dry_run:
+        return {"conversation_id": conv["id"], "model": chosen_model, "prompt": prompt_text}
+
+    if not shutil.which("agy"):
+        raise RuntimeError("`agy` binary not found in PATH.")
+
+    schema_file: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(DIGEST_JSON_SCHEMA, tf)
+            schema_file = Path(tf.name)
+        cmd = [
+            "agy",
+            "-p",
+            prompt_text,
+            "--output-format",
+            "json",
+            "--json-schema",
+            str(schema_file),
+            "--disable-slash-commands",
+            "--model",
+            chosen_model,
+            "--print-timeout",
+            "90s",
+        ]
+        sub_env = {**os.environ, "ENGINEERING_LOG_HOOK_SKIP": "1"}
+        proc = subprocess.run(cmd, env=sub_env, capture_output=True, text=True, check=False, timeout=120)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            raise RuntimeError(f"agy digest failed (exit {proc.returncode}): {truncate(err, 240)}")
+        parsed, ephemeral_id = _parse_agy_print_json(proc.stdout)
+    finally:
+        if schema_file and schema_file.exists():
+            try:
+                schema_file.unlink()
+            except OSError:
+                pass
+
+    # Best-effort cleanup of the ephemeral digest conversation
+    if ephemeral_id and ephemeral_id != conv["id"]:
+        try:
+            subprocess.run(
+                ["agy", "conversations", "clean", "--yes", ephemeral_id],
+                env={**os.environ, "ENGINEERING_LOG_HOOK_SKIP": "1"},
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+        except Exception as exc:
+            print(f"Warning: failed to clean ephemeral digest conversation {ephemeral_id}: {exc}", file=sys.stderr)
+
+    digest = {
+        "source_mtime": conv["source_mtime_ns"],
+        "step_count": conv["step_count"],
+        "generated_at": now_iso(),
+        "model": chosen_model,
+        "one_liner": str(parsed.get("one_liner") or "").strip(),
+        "what_was_done": [str(x).strip() for x in (parsed.get("what_was_done") or []) if str(x).strip()],
+        "whats_remaining": [str(x).strip() for x in (parsed.get("whats_remaining") or []) if str(x).strip()],
+        "suggested_next": [str(x).strip() for x in (parsed.get("suggested_next") or []) if str(x).strip()],
+        "suggested_status": str(parsed.get("suggested_status") or "paused").strip(),
+        "handoff_context": str(parsed.get("handoff_context") or "").strip(),
+    }
+    store.setdefault("digests", {})[conv["id"]] = digest
+    save_store(store)
+    return digest
+
+
+# ── Search Engine ────────────────────────────────────────────────────────────
+
+
+def search_conversations(
+    query: str,
+    dataset: dict[str, Any],
+    *,
+    limit: int = 20,
+    include_internal: bool = False,
+) -> list[dict[str, Any]]:
+    q = query.strip()
+    if not q:
+        return []
+    q_low = q.lower()
+    terms = [t for t in q_low.split() if t]
+    convs = dataset["conversations"]
+    scores: dict[str, dict[str, Any]] = {}
+
+    def bump(cid: str, pts: float, snippet: str = "", source: str = "meta") -> None:
+        if cid not in convs:
+            return
+        if convs[cid]["is_internal_digest"] and not include_internal:
+            return
+        entry = scores.setdefault(cid, {"score": 0.0, "snippets": [], "sources": set()})
+        entry["score"] += pts
+        entry["sources"].add(source)
+        if snippet and snippet not in entry["snippets"] and len(entry["snippets"]) < 3:
+            entry["snippets"].append(truncate(snippet, 160))
+
+    # 1. Substring/token search across enriched metadata
+    for cid, c in convs.items():
+        fields = [
+            (c["title"], 10.0, "title"),
+            (c["project_name"], 6.0, "project"),
+            (c["workspace_display"], 4.0, "workspace"),
+            (" ".join(c["tags"]), 7.0, "tag"),
+            (c["notes"], 6.0, "notes"),
+            (c["summary"], 5.0, "summary"),
+            (" ".join(n["text"] for n in c["next"]), 6.0, "next"),
+            (c["first_user_prompt"], 3.0, "prompt"),
+            (c["last_assistant_reply"], 2.0, "reply"),
+        ]
+        if c["digest"]:
+            fields.append((c["digest"].get("one_liner", ""), 5.0, "digest"))
+            fields.append((" ".join(c["digest"].get("what_was_done", [])), 3.0, "digest"))
+            fields.append((" ".join(c["digest"].get("whats_remaining", [])), 3.0, "digest"))
+        el = c.get("eng_log")
+        if el:
+            if el.get("entry_id"):
+                fields.append((el["entry_id"], 8.0, "eng-log"))
+            if el.get("title"):
+                fields.append((el["title"], 6.0, "eng-log"))
+            for de in el.get("dead_ends") or []:
+                if isinstance(de, dict):
+                    txt = " ".join(str(de.get(k) or "") for k in ("hypothesis", "error_signature", "why_failed"))
+                    fields.append((txt, 5.0, "eng-log"))
+            for br in el.get("belief_revisions") or []:
+                if isinstance(br, dict):
+                    txt = " ".join(str(br.get(k) or "") for k in ("assumed", "contradicted_by", "revised_model"))
+                    fields.append((txt, 5.0, "eng-log"))
+            for rc in (el.get("rule_candidates") or []) + (el.get("graduated_rules") or []):
+                if isinstance(rc, dict):
+                    txt = " ".join(str(rc.get(k) or "") for k in ("rule", "rationale"))
+                    fields.append((txt, 5.0, "eng-log"))
+        for text, weight, src in fields:
+            if not text:
+                continue
+            tl = text.lower()
+            if q_low in tl:
+                bump(cid, weight * 1.5, text, src)
+            elif terms and all(t in tl for t in terms):
+                bump(cid, weight, text, src)
+        if cid.lower().startswith(q_low):
+            bump(cid, 12.0, c["id"], "id")
+
+    # 2. SQLite FTS5 search across Antigravity DBs
+    safe_fts = " ".join(f'"{t.replace(chr(34), "")}"' for t in terms)
+    if safe_fts:
+        for d_str in dataset["data_dirs"]:
+            db_path = Path(d_str) / "conversation_summaries.db"
+            if not db_path.is_file():
+                continue
+            uri = f"file:{urllib.parse.quote(str(db_path))}?mode=ro"
+            conn: sqlite3.Connection | None = None
+            try:
+                conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+                sql = (
+                    "SELECT conversation_id, snippet(conversations_fts, 13, '', '', '…', 16), "
+                    "snippet(conversations_fts, 14, '', '', '…', 16), bm25(conversations_fts) "
+                    "FROM conversations_fts WHERE conversations_fts MATCH ? LIMIT 40"
+                )
+                for row in conn.execute(sql, (safe_fts,)):
+                    cid, u_snip, a_snip, rank = row
+                    snip = (u_snip or a_snip or "").replace("\n", " ").strip()
+                    fts_score = max(1.0, min(8.0, 5.0 - float(rank or 0) * 0.2))
+                    bump(str(cid), fts_score, snip, "transcript")
+            except sqlite3.Error:
+                pass
+            finally:
+                if conn is not None:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+
+    ranked = sorted(scores.items(), key=lambda kv: (-kv[1]["score"], -convs[kv[0]]["last_modified_ts"]))
+    results = []
+    for cid, meta in ranked[: max(1, limit)]:
+        results.append({
+            "conversation": conv_summary_json(convs[cid]),
+            "score": round(meta["score"], 2),
+            "snippets": meta["snippets"],
+            "sources": sorted(meta["sources"]),
+        })
+    return results
+
+
+# ── Graph Helpers ────────────────────────────────────────────────────────────
+
+
+def get_component_subgraph(
+    target_id: str | None,
+    conversations: dict[str, dict[str, Any]],
+    edges: list[dict[str, Any]],
+    include_isolated: bool = False,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    adj: dict[str, set[str]] = defaultdict(set)
+    valid_edges = [e for e in edges if e["from"] in conversations and e["to"] in conversations]
+    for e in valid_edges:
+        adj[e["from"]].add(e["to"])
+        adj[e["to"]].add(e["from"])
+
+    if target_id:
+        visited: set[str] = {target_id}
+        queue = deque([target_id])
+        while queue:
+            cur = queue.popleft()
+            for nxt in adj.get(cur, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        nodes = [conversations[cid] for cid in visited if cid in conversations]
+        sub_edges = [e for e in valid_edges if e["from"] in visited and e["to"] in visited]
+        return nodes, sub_edges
+
+    if include_isolated:
+        nodes = [c for c in conversations.values() if not c["is_internal_digest"]]
+        node_ids = {c["id"] for c in nodes}
+        sub_edges = [e for e in valid_edges if e["from"] in node_ids and e["to"] in node_ids]
+        return nodes, sub_edges
+
+    connected_ids = set(adj.keys())
+    nodes = [conversations[cid] for cid in connected_ids if cid in conversations and not conversations[cid]["is_internal_digest"]]
+    node_ids = {c["id"] for c in nodes}
+    sub_edges = [e for e in valid_edges if e["from"] in node_ids and e["to"] in node_ids]
+    return nodes, sub_edges
+
+
+def render_graph_ascii(
+    nodes: list[dict[str, Any]],
+    edges: list[dict[str, Any]],
+    pal: Palette,
+) -> str:
+    if not nodes:
+        return "No linked conversations found. Use `agy-conversations link <from> <to>` or `handoff`/`branch`."
+    by_id = {n["id"]: n for n in nodes}
+    children: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    indeg: dict[str, int] = {n["id"]: 0 for n in nodes}
+    for e in edges:
+        if e["from"] in by_id and e["to"] in by_id:
+            children[e["from"]].append(e)
+            indeg[e["to"]] += 1
+
+    roots = sorted(
+        [n["id"] for n in nodes if indeg.get(n["id"], 0) == 0],
+        key=lambda cid: -by_id[cid]["last_modified_ts"],
+    )
+    if not roots:
+        roots = [sorted(nodes, key=lambda n: -n["last_modified_ts"])[0]["id"]]
+
+    lines: list[str] = []
+    visited_global: set[str] = set()
+
+    def fmt_node(cid: str) -> str:
+        n = by_id[cid]
+        st = n["status"]
+        sc = pal.status_style(st)
+        next_badge = f" {pal.yellow}[{n['open_next_count']} next]{pal.reset}" if n["open_next_count"] else ""
+        return (
+            f"{pal.cyan}{n['short_id']}{pal.reset} "
+            f"{sc}{st}{pal.reset} "
+            f"{pal.bold}{truncate(n['title'], 38)}{pal.reset} "
+            f"{pal.dim}({n['project_name']}){pal.reset}{next_badge}"
+        )
+
+    def walk(cid: str, prefix: str, path_set: set[str]) -> None:
+        visited_global.add(cid)
+        out = sorted(children.get(cid, []), key=lambda e: (e["kind"], e["to"]))
+        for idx, edge in enumerate(out):
+            is_last = idx == len(out) - 1
+            branch_sym = "└─" if is_last else "├─"
+            cont_sym = "   " if is_last else "│  "
+            tgt = edge["to"]
+            lbl = edge.get("label") or edge["kind"]
+            tag = f"{pal.dim}─{lbl}─▶{pal.reset} "
+            if tgt in path_set:
+                lines.append(f"{prefix}{branch_sym}{tag}{by_id[tgt]['short_id']} (cycle)")
+                continue
+            lines.append(f"{prefix}{branch_sym}{tag}{fmt_node(tgt)}")
+            walk(tgt, prefix + cont_sym + " " * (len(lbl) + 3), path_set | {tgt})
+
+    for root in roots:
+        lines.append(fmt_node(root))
+        walk(root, "", {root})
+        lines.append("")
+
+    # Handle any leftover disconnected cycle members
+    for n in nodes:
+        if n["id"] not in visited_global:
+            lines.append(fmt_node(n["id"]))
+            walk(n["id"], "", {n["id"]})
+            lines.append("")
+
+    return "\n".join(lines).rstrip()
+
+
+def render_graph_dot(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
+    lines = ["digraph agy_conversations {", "  rankdir=LR;", '  node [shape=box, style=rounded, fontname="sans-serif"];']
+    for n in nodes:
+        label = f"{n['short_id']} · {n['title']}\\n[{n['project_name']} | {n['status']}]".replace('"', '\\"')
+        lines.append(f'  "{n["id"]}" [label="{label}"];')
+    for e in edges:
+        lbl = (e.get("label") or e["kind"]).replace('"', '\\"')
+        lines.append(f'  "{e["from"]}" -> "{e["to"]}" [label="{lbl}"];')
+    lines.append("}")
+    return "\n".join(lines)
+
+
+def render_graph_mermaid(nodes: list[dict[str, Any]], edges: list[dict[str, Any]]) -> str:
+    lines = ["flowchart LR"]
+    ids = {n["id"]: f"n_{n['short_id']}" for n in nodes}
+    for n in nodes:
+        safe_title = f"{n['short_id']}: {n['title']} ({n['status']})".replace('"', "'")
+        lines.append(f'  {ids[n["id"]]}["{safe_title}"]')
+    for e in edges:
+        if e["from"] in ids and e["to"] in ids:
+            lbl = (e.get("label") or e["kind"]).replace('"', "'")
+            lines.append(f'  {ids[e["from"]]} -->|"{lbl}"| {ids[e["to"]]}')
+    return "\n".join(lines)
+
+
+# ── Terminal Table Rendering ─────────────────────────────────────────────────
+
+
+def render_border(columns: list[tuple[str, int, str]], left: str, mid: str, right: str) -> str:
+    return left + mid.join("─" * (w + 2) for _, w, _ in columns) + right
+
+
+def render_row(
+    columns: list[tuple[str, int, str]],
+    cells: list[str],
+    styles: list[str] | None = None,
+    reset: str = "",
+) -> str:
+    out = "│"
+    for i, (val, (_, width, align)) in enumerate(zip(cells, columns)):
+        text = truncate(val, width)
+        formatted = f"{text:<{width}}" if align == "left" else f"{text:>{width}}"
+        if styles and styles[i]:
+            formatted = f"{styles[i]}{formatted}{reset}"
+        out += f" {formatted} │"
+    return out
+
+
+def _render_list_table(items: list[dict[str, Any]], pal: Palette, verbose: bool = False) -> None:
+    term_w = shutil.get_terminal_size((120, 24)).columns
+    wide = term_w >= 118
+    if wide:
+        title_w = max(24, min(42, term_w - 86))
+        columns = [
+            ("ID", 8, "left"),
+            ("Age", 4, "right"),
+            ("Status", 10, "left"),
+            ("Project", 18, "left"),
+            ("Title", title_w, "left"),
+            ("Turns", 7, "right"),
+            ("Ctx/Tok", 11, "right"),
+            ("Cost", 6, "right"),
+            ("Nxt", 3, "right"),
+            ("Lnk", 3, "right"),
+            ("D", 1, "left"),
+        ]
+    else:
+        title_w = max(18, min(32, term_w - 58))
+        columns = [
+            ("ID", 8, "left"),
+            ("Age", 4, "right"),
+            ("Status", 8, "left"),
+            ("Project", 14, "left"),
+            ("Title", title_w, "left"),
+            ("Cost", 6, "right"),
+            ("Nxt", 3, "right"),
+        ]
+
+    print(render_border(columns, "┌", "┬", "┐"))
+    print(render_row(columns, [c[0] for c in columns]))
+    print(render_border(columns, "├", "┼", "┤"))
+
+    for c in items:
+        pin = "*" if c["pinned"] else ""
+        d_glyph = "✦" if c["digest_state"] == "fresh" else ("◌" if c["digest_state"] == "stale" else "·")
+        lnk = c["in_degree"] + c["out_degree"]
+        ctx_tok = f"{fmt_tok(c['last_context_tokens'])}/{fmt_tok(c['total_tokens'])}" if c["total_tokens"] else "—"
+        turns = f"{c['user_turns']}/{c['step_count']}" if c["step_count"] else "—"
+        cost = fmt_usd(c["est_cost_usd"]) if c["est_cost_usd"] > 0 else "—"
+        nxt = str(c["open_next_count"]) if c["open_next_count"] else "·"
+        st_style = pal.status_style(c["status"])
+        ctx_style = pal.red if c["context_pressure"] == "high" else (pal.yellow if c["context_pressure"] == "medium" else "")
+        d_style = pal.green if c["digest_state"] == "fresh" else (pal.yellow if c["digest_state"] == "stale" else pal.dim)
+
+        if wide:
+            cells = [
+                c["short_id"],
+                c["age"],
+                c["status"],
+                c["project_name"],
+                f"{pin}{c['title']}",
+                turns,
+                ctx_tok,
+                cost,
+                nxt,
+                str(lnk) if lnk else "·",
+                d_glyph,
+            ]
+            styles = [
+                pal.cyan,
+                pal.dim,
+                st_style,
+                "",
+                pal.bold if c["pinned"] or c["status"] == "running" else "",
+                pal.dim,
+                ctx_style,
+                pal.yellow if c["est_cost_usd"] > 0 else pal.dim,
+                pal.yellow if c["open_next_count"] else pal.dim,
+                pal.blue if lnk else pal.dim,
+                d_style,
+            ]
+        else:
+            cells = [
+                c["short_id"],
+                c["age"],
+                c["status"],
+                c["project_name"],
+                f"{pin}{c['title']}",
+                cost,
+                nxt,
+            ]
+            styles = [
+                pal.cyan,
+                pal.dim,
+                st_style,
+                "",
+                pal.bold if c["pinned"] else "",
+                pal.yellow if c["est_cost_usd"] > 0 else pal.dim,
+                pal.yellow if c["open_next_count"] else pal.dim,
+            ]
+        print(render_row(columns, cells, styles, pal.reset))
+        if verbose:
+            if c["summary"]:
+                print(f"│   {pal.dim}↳ {truncate(c['summary'], term_w - 8)}{pal.reset}")
+            open_items = [n["text"] for n in c["next"] if not n.get("done")]
+            if open_items:
+                print(f"│   {pal.yellow}☐ {truncate(open_items[0], term_w - 8)}{pal.reset}")
+
+    print(render_border(columns, "└", "┴", "┘"))
+
+
+# ── CLI Command Handlers ─────────────────────────────────────────────────────
+
+
+def cmd_list(args: argparse.Namespace) -> int:
+    pal = make_palette(args.no_color, args.json)
+    dataset = load_dataset()
+    directory = os.getcwd() if args.here else args.dir
+    items = filter_conversations(
+        dataset["conversations"],
+        project=args.project,
+        directory=directory,
+        status=args.status,
+        tag=args.tag,
+        model=args.model,
+        has_next=args.has_next,
+        stale_digest=args.stale_digest,
+        eng_log_status=args.eng_log,
+        include_all=args.all,
+        include_internal=args.include_internal,
+        sort_by=args.sort,
+    )
+    total_matched = len(items)
+    if args.limit and args.limit > 0:
+        items = items[: args.limit]
+
+    if args.json:
+        payload = {
+            "total": total_matched,
+            "shown": len(items),
+            "rates_source": dataset["rates_source"],
+            "conversations": [conv_summary_json(c) for c in items],
+        }
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    if not items:
+        print(f"{pal.yellow}No matching conversations found.{pal.reset}")
+        return 0
+
+    if args.compact:
+        for c in items:
+            sc = pal.status_style(c["status"])
+            nxt = f" [{c['open_next_count']} next]" if c["open_next_count"] else ""
+            print(
+                f"{pal.cyan}{c['short_id']}{pal.reset}  {c['age']:>4}  "
+                f"{sc}{c['status']:<10}{pal.reset}  {c['project_name']:<18}  "
+                f"{truncate(c['title'], 44)}{pal.yellow}{nxt}{pal.reset}"
+            )
+        return 0
+
+    total_cost = sum(c["est_cost_usd"] for c in items)
+    total_disk = sum(c["disk_bytes"] for c in items)
+    total_open_next = sum(c["open_next_count"] for c in items)
+    print(
+        f"{pal.bold}{pal.cyan}agy-conversations{pal.reset}  "
+        f"{len(items)}/{total_matched} shown · "
+        f"{total_open_next} open next · "
+        f"{pal.yellow}{fmt_usd(total_cost)}{pal.reset} · "
+        f"{pal.dim}{fmt_bytes(total_disk)} disk{pal.reset}"
+    )
+
+    if args.group == "none":
+        _render_list_table(items, pal, verbose=args.verbose)
+    else:
+        groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for c in items:
+            key = c["project_name"] if args.group == "project" else c["status"]
+            groups[key].append(c)
+        for g_name in sorted(groups.keys()):
+            g_items = groups[g_name]
+            g_cost = sum(x["est_cost_usd"] for x in g_items)
+            print(f"\n{pal.bold}{g_name}{pal.reset} {pal.dim}({len(g_items)} · {fmt_usd(g_cost)}){pal.reset}")
+            _render_list_table(g_items, pal, verbose=args.verbose)
+
+    print(f"{pal.dim}D: ✦ fresh digest · ◌ stale · · none  |  Ctx/Tok red ≥{fmt_tok(CONTEXT_WARN_TOKENS)} ctx (consider handoff){pal.reset}")
+    return 0
+
+
+def cmd_show(args: argparse.Namespace) -> int:
+    pal = make_palette(args.no_color, args.json)
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        print(json.dumps(conv_detail_json(conv, dataset["edges"]), indent=2))
+        return 0
+
+    sc = pal.status_style(conv["status"])
+    print(f"\n{pal.bold}{conv['title']}{pal.reset}")
+    print(f"{pal.cyan}{conv['id']}{pal.reset}  ·  {sc}{conv['status']}{pal.reset} ({conv['status_source']})  ·  priority: {conv['priority']}  ·  origins: {', '.join(conv['origins'])}")
+    ws_line = conv["workspace_display"] or "(no workspace)"
+    if conv["git_branch"]:
+        ws_line += f"  [{conv['git_branch']}]"
+    if conv["workspace_path"] and not conv["workspace_exists"]:
+        ws_line += f" {pal.red}(missing){pal.reset}"
+    print(f"Workspace: {ws_line}")
+    if conv["tags"]:
+        print(f"Tags:      {', '.join(conv['tags'])}")
+    print(f"Modified:  {fmt_local_time(conv['last_modified_ts'])} ({conv['age']} ago)  ·  Disk: {fmt_bytes(conv['disk_bytes'])}")
+
+    # Telemetry & context pressure bar
+    ctx = conv["last_context_tokens"]
+    bar_w = 24
+    filled = min(bar_w, int(round((ctx / CONTEXT_MAX_TOKENS) * bar_w))) if ctx > 0 else 0
+    bar_col = pal.red if ctx >= CONTEXT_WARN_TOKENS else (pal.yellow if ctx >= 80_000 else pal.green)
+    bar = f"{bar_col}{'█' * filled}{pal.dim}{'░' * (bar_w - filled)}{pal.reset}"
+    print(f"\n{pal.bold}Telemetry{pal.reset}")
+    print(f"  Turns:    {conv['user_turns']} user / {conv['model_turns']} model / {conv['step_count']} steps / {conv['tool_calls']} tool calls")
+    print(f"  Tokens:   {fmt_tok(conv['total_tokens'])} total (in {fmt_tok(conv['input_tokens'])}, cache {fmt_tok(conv['cache_read_tokens'])} [{conv['cache_hit_pct']:.1f}%], out {fmt_tok(conv['output_tokens'])})")
+    print(f"  Cost:     {pal.yellow}{fmt_usd(conv['est_cost_usd'])}{pal.reset}  (saved {pal.green}{fmt_usd(conv['cache_saved_usd'])}{pal.reset} via cache)")
+    print(f"  Context:  [{bar}] {fmt_tok(ctx)}" + (f"  {pal.red}⚠ High context — good handoff candidate{pal.reset}" if ctx >= CONTEXT_WARN_TOKENS else ""))
+    if conv["models_used"]:
+        models_str = ", ".join(f"{m} ({n})" for m, n in sorted(conv["models_used"].items(), key=lambda kv: -kv[1]))
+        print(f"  Models:   {models_str}")
+
+    # Summary / Digest
+    digest = conv["digest"]
+    print(f"\n{pal.bold}Digest ({conv['digest_state']}){pal.reset}")
+    if digest:
+        print(f"  {digest['one_liner']}")
+        if digest.get("what_was_done"):
+            print(f"  {pal.green}Done:{pal.reset}")
+            for x in digest["what_was_done"]:
+                print(f"    • {x}")
+        if digest.get("whats_remaining"):
+            print(f"  {pal.yellow}Remaining:{pal.reset}")
+            for x in digest["whats_remaining"]:
+                print(f"    • {x}")
+        if digest.get("suggested_next"):
+            print(f"  {pal.cyan}AI Suggested Next:{pal.reset} (run `agy-conversations next accept {conv['short_id']}`)")
+            for x in digest["suggested_next"]:
+                print(f"    • {x}")
+    else:
+        for x in conv["heuristic_done"]:
+            print(f"  • {x}")
+        if conv["heuristic_remaining"]:
+            print(f"  {pal.yellow}Possible remaining:{pal.reset}")
+            for x in conv["heuristic_remaining"]:
+                print(f"    • {x}")
+
+    if conv["artifacts"]:
+        print(f"\n{pal.bold}Artifacts{pal.reset}: {', '.join(conv['artifacts'])}")
+
+    # Next checklist
+    print(f"\n{pal.bold}Next Steps ({conv['open_next_count']} open){pal.reset}")
+    if conv["next"]:
+        for i, item in enumerate(conv["next"], 1):
+            box = f"{pal.green}[x]{pal.reset}" if item.get("done") else f"{pal.yellow}[ ]{pal.reset}"
+            print(f"  {i}. {box} {item['text']} {pal.dim}({item.get('id', '')}){pal.reset}")
+    else:
+        print(f"  {pal.dim}(none — add with `agy-conversations next add {conv['short_id']} \"...\"`){pal.reset}")
+
+    if conv["notes"]:
+        print(f"\n{pal.bold}Notes{pal.reset}\n  {conv['notes']}")
+
+    el = conv.get("eng_log")
+    if el:
+        print(f"\n{pal.bold}Engineering Log{pal.reset} ({el['status']})")
+        if el.get("entry_id"):
+            rating_bits = []
+            if el.get("session_shape"):
+                rating_bits.append(f"shape={el['session_shape']}")
+            if el.get("outcome"):
+                rating_bits.append(f"outcome={el['outcome']}")
+            if el.get("confidence"):
+                rating_bits.append(f"confidence={el['confidence']}")
+            if el.get("friction") is not None:
+                rating_bits.append(f"friction={el['friction']}")
+            if el.get("value") is not None:
+                rating_bits.append(f"value={el['value']}")
+            print(f"  Entry: {pal.cyan}{el['entry_id']}{pal.reset}  {el.get('title') or ''}")
+            if rating_bits:
+                print(f"  {' · '.join(rating_bits)}")
+            for br in (el.get("belief_revisions") or [])[:3]:
+                if isinstance(br, dict) and br.get("revised_model"):
+                    print(f"  Δ Belief: {truncate(str(br['revised_model']), 120)}")
+            for de in (el.get("dead_ends") or [])[:3]:
+                if isinstance(de, dict):
+                    print(f"  ✕ Dead end: {truncate(str(de.get('why_failed') or de.get('hypothesis') or ''), 120)}")
+            for rc in (el.get("graduated_rules") or []) + (el.get("rule_candidates") or []):
+                if isinstance(rc, dict) and rc.get("rule"):
+                    print(f"  • Rule: {truncate(str(rc['rule']), 120)}")
+            for th in (el.get("open_threads") or [])[:5]:
+                print(f"  ○ Thread: {truncate(str(th), 120)}")
+        elif el.get("pending"):
+            p_info = el["pending"]
+            print(f"  Pending stub: {p_info.get('stub_file')} (retries: {p_info.get('retry_count', 0)})")
+            if p_info.get("last_error"):
+                print(f"  Last error: {p_info['last_error']}")
+        elif el.get("processed"):
+            print(f"  Processed: {el['processed'].get('status')} — {el['processed'].get('detail')}")
+
+    # Graph connections
+    incoming = [e for e in dataset["edges"] if e["to"] == conv["id"]]
+    outgoing = [e for e in dataset["edges"] if e["from"] == conv["id"]]
+    if incoming or outgoing:
+        print(f"\n{pal.bold}Graph Links{pal.reset}")
+        for e in incoming:
+            other = dataset["conversations"].get(e["from"])
+            ot = other["title"] if other else e["from"]
+            print(f"  ← {e['kind']} ({e['source']})  {pal.cyan}{short_id(e['from'])}{pal.reset} {truncate(ot, 48)}")
+        for e in outgoing:
+            other = dataset["conversations"].get(e["to"])
+            ot = other["title"] if other else e["to"]
+            print(f"  → {e['kind']} ({e['source']})  {pal.cyan}{short_id(e['to'])}{pal.reset} {truncate(ot, 48)}")
+
+    print(f"\n{pal.bold}Actions{pal.reset}")
+    print(f"  Resume:    {build_resume_command(conv)}")
+    print(f"  Handoff:   agy-conversations handoff {conv['short_id']} --model gemini-4-neon-high --launch")
+    print(f"  Digest:    agy-conversations digest {conv['short_id']}")
+    print(f"  Log Queue: agy-conversations log-queue {conv['short_id']}")
+    print(f"  Distill:   agy-conversations distill {conv['short_id']}")
+    print()
+    return 0
+
+
+def cmd_search(args: argparse.Namespace) -> int:
+    pal = make_palette(args.no_color, args.json)
+    dataset = load_dataset()
+    results = search_conversations(
+        args.query, dataset, limit=args.limit, include_internal=args.include_internal
+    )
+    if args.json:
+        print(json.dumps({"query": args.query, "results": results}, indent=2))
+        return 0
+    if not results:
+        print(f"{pal.yellow}No matches for '{args.query}'.{pal.reset}")
+        return 0
+    print(f"{pal.bold}Search results for '{args.query}' ({len(results)}):{pal.reset}\n")
+    for r in results:
+        c = r["conversation"]
+        sc = pal.status_style(c["status"])
+        print(
+            f"{pal.cyan}{c['short_id']}{pal.reset}  {c['age']:>4}  {sc}{c['status']:<9}{pal.reset}  "
+            f"{pal.bold}{c['title']}{pal.reset}  {pal.dim}({c['project_name']} · {', '.join(r['sources'])}){pal.reset}"
+        )
+        for s in r["snippets"][:2]:
+            print(f"    {pal.dim}↳ {s}{pal.reset}")
+    return 0
+
+
+def cmd_graph(args: argparse.Namespace) -> int:
+    pal = make_palette(args.no_color, args.json)
+    dataset = load_dataset()
+    target_id = None
+    if args.id:
+        try:
+            target_id = resolve_conv_id(args.id, dataset["conversations"])["id"]
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    nodes, edges = get_component_subgraph(
+        target_id,
+        dataset["conversations"],
+        dataset["edges"],
+        include_isolated=args.all,
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "nodes": [conv_summary_json(n) for n in nodes],
+                    "edges": edges,
+                },
+                indent=2,
+            )
+        )
+        return 0
+    if args.dot:
+        print(render_graph_dot(nodes, edges))
+        return 0
+    if args.mermaid:
+        print(render_graph_mermaid(nodes, edges))
+        return 0
+    print(render_graph_ascii(nodes, edges, pal))
+    return 0
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    store = dataset["store"]
+    entry = ensure_conv_entry(store, conv["id"])
+    new_status = args.status.strip().lower()
+    if new_status == "clear":
+        entry["status"] = None
+    elif new_status in VALID_STATUSES:
+        entry["status"] = new_status
+    else:
+        print(f"Invalid status '{new_status}'. Choose from: {', '.join(VALID_STATUSES)}, clear", file=sys.stderr)
+        return 1
+    if args.priority:
+        entry["priority"] = args.priority
+    if args.note is not None:
+        entry["notes"] = args.note
+    if args.summary is not None:
+        entry["summary"] = args.summary
+    entry["updated_at"] = now_iso()
+    save_store(store)
+    print(f"Updated {conv['short_id']} ({conv['title']}): status={entry['status'] or 'auto'}, priority={entry['priority']}")
+    return 0
+
+
+def cmd_tag(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    store = dataset["store"]
+    entry = ensure_conv_entry(store, conv["id"])
+    tags = list(entry.get("tags") or [])
+    for raw in args.tags:
+        if raw.startswith("-"):
+            rem = raw[1:].strip()
+            tags = [t for t in tags if t.lower() != rem.lower()]
+        else:
+            add = raw[1:].strip() if raw.startswith("+") else raw.strip()
+            if add and not any(t.lower() == add.lower() for t in tags):
+                tags.append(add)
+    entry["tags"] = tags
+    entry["updated_at"] = now_iso()
+    save_store(store)
+    print(f"Tags for {conv['short_id']}: {', '.join(tags) if tags else '(none)'}")
+    return 0
+
+
+def cmd_next(args: argparse.Namespace) -> int:
+    pal = make_palette(getattr(args, "no_color", False), getattr(args, "json", False))
+    dataset = load_dataset()
+    store = dataset["store"]
+    action = args.action or "list"
+
+    if action == "list":
+        rows = []
+        for c in dataset["conversations"].values():
+            if c["is_internal_digest"]:
+                continue
+            if args.project and args.project.lower() not in c["project_name"].lower():
+                continue
+            items = c["next"] if args.all else [n for n in c["next"] if not n.get("done")]
+            if not items:
+                continue
+            rows.append((c, items))
+        rows.sort(key=lambda pair: (-pair[0]["last_modified_ts"]))
+        if args.json:
+            print(
+                json.dumps(
+                    [
+                        {
+                            "conversation_id": c["id"],
+                            "short_id": c["short_id"],
+                            "title": c["title"],
+                            "project_name": c["project_name"],
+                            "status": c["status"],
+                            "items": items,
+                        }
+                        for c, items in rows
+                    ],
+                    indent=2,
+                )
+            )
+            return 0
+        if not rows:
+            print(f"{pal.dim}No open next items. Add one with `agy-conversations next add <id> \"...\"`.{pal.reset}")
+            return 0
+        for c, items in rows:
+            print(f"{pal.cyan}{c['short_id']}{pal.reset}  {pal.bold}{c['title']}{pal.reset}  {pal.dim}({c['project_name']}){pal.reset}")
+            for i, it in enumerate(items, 1):
+                mark = f"{pal.green}[x]{pal.reset}" if it.get("done") else f"{pal.yellow}[ ]{pal.reset}"
+                print(f"  {i}. {mark} {it['text']} {pal.dim}({it.get('id', '')}){pal.reset}")
+        return 0
+
+    if not args.id:
+        print(f"Usage: agy-conversations next {action} <id> ...", file=sys.stderr)
+        return 1
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    entry = ensure_conv_entry(store, conv["id"])
+    items = entry["next"]
+
+    if action == "add":
+        text = " ".join(args.rest).strip()
+        if not text:
+            print("Error: Provide next item text.", file=sys.stderr)
+            return 1
+        item = {
+            "id": make_item_id(text),
+            "text": text,
+            "done": False,
+            "created_at": now_iso(),
+            "completed_at": None,
+        }
+        items.append(item)
+        entry["updated_at"] = now_iso()
+        save_store(store)
+        print(f"Added next item {item['id']} to {conv['short_id']}: {text}")
+        return 0
+
+    if action == "accept":
+        digest = store.get("digests", {}).get(conv["id"])
+        if not digest or not digest.get("suggested_next"):
+            print(f"No AI-suggested next items for {conv['short_id']}. Run `agy-conversations digest {conv['short_id']}` first.")
+            return 0
+        existing_low = {it["text"].strip().lower() for it in items}
+        added = 0
+        for s in digest["suggested_next"]:
+            st = str(s).strip()
+            if st and st.lower() not in existing_low:
+                items.append({
+                    "id": make_item_id(st),
+                    "text": st,
+                    "done": False,
+                    "created_at": now_iso(),
+                    "completed_at": None,
+                })
+                existing_low.add(st.lower())
+                added += 1
+        entry["updated_at"] = now_iso()
+        save_store(store)
+        print(f"Accepted {added} suggested next item(s) for {conv['short_id']}.")
+        return 0
+
+    if action in ("done", "undone", "rm"):
+        if not args.rest:
+            print(f"Error: Provide item index or ID for `{action}`.", file=sys.stderr)
+            return 1
+        target = _find_next_item(items, args.rest[0])
+        if not target:
+            print(f"Error: No next item matching '{args.rest[0]}'.", file=sys.stderr)
+            return 1
+        if action == "rm":
+            items.remove(target)
+            print(f"Removed next item from {conv['short_id']}: {target['text']}")
+        else:
+            target["done"] = action == "done"
+            target["completed_at"] = now_iso() if target["done"] else None
+            print(f"Marked {'done' if target['done'] else 'open'} in {conv['short_id']}: {target['text']}")
+        entry["updated_at"] = now_iso()
+        save_store(store)
+        return 0
+
+    print(f"Unknown next action: {action}", file=sys.stderr)
+    return 1
+
+
+def cmd_link(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        src = resolve_conv_id(args.from_id, dataset["conversations"])
+        tgt = resolve_conv_id(args.to_id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if src["id"] == tgt["id"]:
+        print("Error: Cannot link a conversation to itself.", file=sys.stderr)
+        return 1
+    store = dataset["store"]
+    edges = store.setdefault("edges", [])
+    for e in edges:
+        if e.get("from") == src["id"] and e.get("to") == tgt["id"] and e.get("kind") == args.kind:
+            e["label"] = args.label or e.get("label") or ""
+            save_store(store)
+            print(f"Updated edge {src['short_id']} ─{args.kind}─▶ {tgt['short_id']}")
+            return 0
+    edge = {
+        "id": make_item_id(f"{src['id']}:{tgt['id']}:{args.kind}"),
+        "from": src["id"],
+        "to": tgt["id"],
+        "kind": args.kind,
+        "label": args.label or "",
+        "created_at": now_iso(),
+    }
+    edges.append(edge)
+    save_store(store)
+    print(f"Linked {src['short_id']} ─{args.kind}─▶ {tgt['short_id']}")
+    return 0
+
+
+def cmd_unlink(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        src = resolve_conv_id(args.from_id, dataset["conversations"])
+        tgt = resolve_conv_id(args.to_id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    store = dataset["store"]
+    before = len(store.get("edges") or [])
+    store["edges"] = [
+        e for e in (store.get("edges") or [])
+        if not (
+            e.get("from") == src["id"]
+            and e.get("to") == tgt["id"]
+            and (not args.kind or e.get("kind") == args.kind)
+        )
+    ]
+    removed = before - len(store["edges"])
+    save_store(store)
+    print(f"Removed {removed} manual edge(s) between {src['short_id']} and {tgt['short_id']}.")
+    return 0
+
+
+def cmd_digest(args: argparse.Namespace) -> int:
+    if args.watch is not None:
+        interval = max(30, args.watch)
+        print(f"Watching idle conversations for stale digests every {interval}s (Ctrl+C to stop)…")
+        try:
+            while True:
+                dataset = load_dataset()
+                candidates = [
+                    c for c in dataset["conversations"].values()
+                    if not c["is_internal_digest"]
+                    and not c["is_empty"]
+                    and c["status"] != "running"
+                    and c["digest_state"] != "fresh"
+                ]
+                candidates.sort(key=lambda x: -x["last_modified_ts"])
+                for c in candidates[: args.max]:
+                    try:
+                        d = run_digest_for_conv(c, dataset["store"], model=args.model, dry_run=args.dry_run)
+                        print(f"[{time.strftime('%H:%M:%S')}] Digested {c['short_id']}: {truncate(d.get('one_liner', ''), 64)}")
+                    except Exception as exc:
+                        print(f"[{time.strftime('%H:%M:%S')}] Failed {c['short_id']}: {exc}", file=sys.stderr)
+                time.sleep(interval)
+        except KeyboardInterrupt:
+            return 0
+
+    dataset = load_dataset()
+    targets: list[dict[str, Any]] = []
+    if args.id:
+        try:
+            targets = [resolve_conv_id(args.id, dataset["conversations"])]
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+    elif args.stale:
+        targets = [
+            c for c in dataset["conversations"].values()
+            if not c["is_internal_digest"]
+            and not c["is_empty"]
+            and c["status"] != "running"
+            and (args.force or c["digest_state"] != "fresh")
+        ]
+        targets.sort(key=lambda x: -x["last_modified_ts"])
+        targets = targets[: args.max]
+    else:
+        print("Specify a conversation <id>, --stale, or --watch.", file=sys.stderr)
+        return 1
+
+    results = []
+    for c in targets:
+        if not args.force and c["digest_state"] == "fresh" and not args.dry_run:
+            results.append({"conversation_id": c["id"], "skipped": True, "digest": c["digest"]})
+            if not args.json:
+                print(f"{c['short_id']} already has a fresh digest (use --force to regenerate).")
+            continue
+        try:
+            d = run_digest_for_conv(c, dataset["store"], model=args.model, dry_run=args.dry_run)
+            results.append({"conversation_id": c["id"], "digest": d})
+            if not args.json:
+                if args.dry_run:
+                    print(f"--- Dry-run prompt for {c['short_id']} ({d['model']}) ---")
+                    print(d["prompt"])
+                else:
+                    print(f"Digested {c['short_id']} ({c['title']}): {d['one_liner']}")
+        except Exception as exc:
+            print(f"Error digesting {c['short_id']}: {exc}", file=sys.stderr)
+            if len(targets) == 1:
+                return 1
+
+    if args.json:
+        print(json.dumps({"results": results}, indent=2))
+    return 0
+
+
+def cmd_log_queue(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+        result = queue_conv_for_eng_log(conv, force=bool(args.force))
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Queued {conv['short_id']} for engineering-log distillation ({result['stub_file']}).")
+    return 0
+
+
+def cmd_distill(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+        result = distill_conv_now(
+            conv,
+            model=args.model,
+            sync_rules=not args.no_sync_rules,
+            promote_ledger=not args.no_sync_rules,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(
+            f"Distilled {conv['short_id']}: logged={len(result.get('logged') or [])} "
+            f"appended={len(result.get('appended') or [])} skipped={len(result.get('skipped') or [])} "
+            f"failed={len(result.get('failed') or [])}"
+        )
+    return 0
+
+
+def cmd_close_thread(args: argparse.Namespace) -> int:
+    try:
+        result = close_eng_log_thread(args.entry_id, args.thread_text, note=args.note or "")
+    except (ValueError, RuntimeError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Closed thread on {args.entry_id}: {args.thread_text}")
+    return 0
+
+
+def _cmd_handoff_or_branch(args: argparse.Namespace, kind: str) -> int:
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    target_dir = str(Path(args.dir).expanduser().resolve()) if args.dir else conv["workspace_path"]
+    brief = build_handoff_brief(
+        conv,
+        kind=kind,
+        focus=args.focus or "",
+        selected_next_indices=args.next or None,
+        target_dir=target_dir,
+        eng_log_state=dataset["eng_log"],
+        include_eng_log=not args.no_eng_log,
+    )
+    launch_cmd = build_launch_command(
+        brief,
+        target_dir=target_dir,
+        model=args.model,
+        effort=args.effort,
+        mode=args.mode,
+    )
+
+    if args.copy:
+        try:
+            subprocess.run(["pbcopy"], input=brief, text=True, check=True)
+            print(f"Copied {kind} brief for {conv['short_id']} to clipboard.", file=sys.stderr)
+        except Exception as exc:
+            print(f"Warning: could not copy to clipboard: {exc}", file=sys.stderr)
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "parent_id": conv["id"],
+                    "kind": kind,
+                    "target_dir": target_dir,
+                    "model": args.model,
+                    "brief": brief,
+                    "command": launch_cmd,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.launch and not args.dry_run:
+        if target_dir and Path(target_dir).is_dir():
+            os.chdir(target_dir)
+        argv = ["agy"]
+        if args.model:
+            argv.extend(["--model", args.model])
+        if args.effort:
+            argv.extend(["--effort", args.effort])
+        if args.mode:
+            argv.extend(["--mode", args.mode])
+        argv.extend(["-i", brief])
+        os.execvp("agy", argv)
+        return 0
+
+    print(brief)
+    print("─" * 60)
+    print(f"Launch command:\n{launch_cmd}")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    dataset = load_dataset()
+    try:
+        conv = resolve_conv_id(args.id, dataset["conversations"])
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    cmd_str = build_resume_command(conv, model=args.model, effort=args.effort, mode=args.mode)
+    if args.print_cmd:
+        print(cmd_str)
+        return 0
+    if conv["workspace_path"] and conv["workspace_exists"]:
+        os.chdir(conv["workspace_path"])
+    argv = ["agy", "-r", conv["id"]]
+    if args.model:
+        argv.extend(["--model", args.model])
+    if args.effort:
+        argv.extend(["--effort", args.effort])
+    if args.mode:
+        argv.extend(["--mode", args.mode])
+    os.execvp("agy", argv)
+    return 0
+
+
+# ── Local HTTP API & Static SPA Server ───────────────────────────────────────
+
+
+ALLOWED_HOST_PREFIXES = ("127.0.0.1", "localhost", "[::1]")
+
+
+def _is_local_host(host: str) -> bool:
+    if not host:
+        return False
+    bare = host.split(":", 1)[0].lower() if not host.startswith("[") else host.split("]", 1)[0].lower() + "]"
+    return bare in ALLOWED_HOST_PREFIXES
+
+
+def _is_local_origin(origin: str) -> bool:
+    if not origin:
+        return True
+    try:
+        parsed = urllib.parse.urlparse(origin)
+        return parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    except Exception:
+        return False
+
+
+def build_overview_payload() -> dict[str, Any]:
+    dataset = load_dataset()
+    convs = [
+        c for c in dataset["conversations"].values()
+        if not c["is_internal_digest"]
+    ]
+    convs.sort(key=lambda x: -x["last_modified_ts"])
+    conv_ids = {c["id"] for c in convs}
+    edges = [e for e in dataset["edges"] if e["from"] in conv_ids and e["to"] in conv_ids]
+
+    projects = sorted({c["project_name"] for c in convs if c["project_name"]})
+    models_seen = sorted({m for c in convs for m in c["models_used"]})
+    pricing = {
+        k: {"input": v[0], "cached": v[1], "output": v[2]}
+        for k, v in dataset["rates_map"].items()
+    }
+
+    open_next_queue = []
+    for c in convs:
+        if c["archived"]:
+            continue
+        for item in c["next"]:
+            if not item.get("done"):
+                open_next_queue.append({
+                    "conversation_id": c["id"],
+                    "short_id": c["short_id"],
+                    "conversation_title": c["title"],
+                    "project_name": c["project_name"],
+                    "status": c["status"],
+                    "item": item,
+                    "suggested": False,
+                })
+        if c["digest"] and c["digest"].get("suggested_next"):
+            tracked = {n["text"].strip().lower() for n in c["next"]}
+            for s in c["digest"]["suggested_next"]:
+                st = str(s).strip()
+                if st and st.lower() not in tracked:
+                    open_next_queue.append({
+                        "conversation_id": c["id"],
+                        "short_id": c["short_id"],
+                        "conversation_title": c["title"],
+                        "project_name": c["project_name"],
+                        "status": c["status"],
+                        "item": {"id": f"sug-{hashlib.sha1(st.encode()).hexdigest()[:6]}", "text": st, "done": False},
+                        "suggested": True,
+                    })
+
+    active_convs = [c for c in convs if not c["archived"] and not c["is_empty"]]
+    eng = dataset["eng_log"]
+    return {
+        "generated_at": now_iso(),
+        "rates_source": dataset["rates_source"],
+        "pricing": pricing,
+        "projects": projects,
+        "models": models_seen,
+        "stats": {
+            "total_conversations": len(active_convs),
+            "all_conversations": len(convs),
+            "running": sum(1 for c in active_convs if c["status"] == "running"),
+            "waiting": sum(1 for c in active_convs if c["status"] == "waiting"),
+            "open_next": sum(1 for c in active_convs for n in c["next"] if not n.get("done")),
+            "total_cost_usd": round(sum(c["est_cost_usd"] for c in convs), 4),
+            "total_tokens": sum(c["total_tokens"] for c in convs),
+            "total_disk_bytes": sum(c["disk_bytes"] for c in convs),
+            "linked_conversations": sum(1 for c in convs if c["in_degree"] or c["out_degree"]),
+            "total_edges": len(edges),
+            "stale_digests": sum(1 for c in active_convs if c["digest_state"] != "fresh"),
+            "eng_log_available": bool(eng.get("available")),
+            "eng_log_logged": sum(
+                1 for c in convs if (c.get("eng_log") or {}).get("status") == "logged"
+            ),
+            "eng_log_queued": sum(
+                1 for c in convs if (c.get("eng_log") or {}).get("status") == "queued"
+            ),
+            "eng_log_failed": sum(
+                1 for c in convs if (c.get("eng_log") or {}).get("status") == "failed"
+            ),
+            "eng_log_open_threads": len(eng.get("open_threads") or []),
+        },
+        "conversations": [conv_summary_json(c) for c in convs],
+        "edges": edges,
+        "next_queue": open_next_queue,
+        "eng_log_threads": list(eng.get("open_threads") or []),
+    }
+
+
+def make_http_handler(dist_dir: Path) -> type[BaseHTTPRequestHandler]:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def _send_json(self, code: int, payload: Any) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _read_json(self) -> dict[str, Any]:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length == 0:
+                return {}
+            raw = self.rfile.read(length).decode("utf-8", errors="replace")
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object.")
+            return data
+
+        def _check_local(self) -> bool:
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin", "")
+            if not _is_local_host(host) or not _is_local_origin(origin):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "Localhost requests only."})
+                return False
+            return True
+
+        def _serve_static(self, rel_path: str) -> None:
+            if not dist_dir.is_dir():
+                msg = (
+                    "UI bundle not built yet. Run:\n"
+                    "  make ui-build\n"
+                    "or:\n"
+                    "  pnpm --dir ui install && pnpm --dir ui build\n"
+                ).encode("utf-8")
+                self.send_response(HTTPStatus.NOT_FOUND)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(msg)))
+                self.end_headers()
+                self.wfile.write(msg)
+                return
+
+            clean = rel_path.lstrip("/") or "index.html"
+            target = (dist_dir / clean).resolve()
+            root = dist_dir.resolve()
+            if not target.is_relative_to(root) or not target.is_file():
+                target = root / "index.html"
+            if not target.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "index.html not found in UI dist."})
+                return
+
+            ctype, _ = mimetypes.guess_type(str(target))
+            if not ctype:
+                ctype = "application/octet-stream"
+            if ctype.startswith("text/") or ctype in ("application/javascript", "application/json", "image/svg+xml"):
+                ctype += "; charset=utf-8"
+            body = target.read_bytes()
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            if not self._check_local():
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            try:
+                if path == "/api/overview":
+                    self._send_json(HTTPStatus.OK, build_overview_payload())
+                    return
+                if path == "/api/search":
+                    q = (qs.get("q") or [""])[0]
+                    limit = int((qs.get("limit") or ["20"])[0])
+                    dataset = load_dataset()
+                    results = search_conversations(q, dataset, limit=limit)
+                    self._send_json(HTTPStatus.OK, {"query": q, "results": results})
+                    return
+                m = re.match(r"^/api/conversations/([^/]+)$", path)
+                if m:
+                    cid = urllib.parse.unquote(m.group(1))
+                    dataset = load_dataset()
+                    conv = resolve_conv_id(cid, dataset["conversations"])
+                    self._send_json(HTTPStatus.OK, conv_detail_json(conv, dataset["edges"]))
+                    return
+                if path.startswith("/api/"):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint."})
+                    return
+                self._serve_static(path)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_POST(self) -> None:
+            if not self._check_local():
+                return
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                body = self._read_json()
+                dataset = load_dataset()
+                store = dataset["store"]
+
+                if path == "/api/links":
+                    src = resolve_conv_id(str(body.get("from") or ""), dataset["conversations"])
+                    tgt = resolve_conv_id(str(body.get("to") or ""), dataset["conversations"])
+                    kind = str(body.get("kind") or "relates")
+                    if kind not in VALID_EDGE_KINDS:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid edge kind: {kind}"})
+                        return
+                    if src["id"] == tgt["id"]:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Cannot link a conversation to itself."})
+                        return
+                    edge = {
+                        "id": make_item_id(f"{src['id']}:{tgt['id']}:{kind}"),
+                        "from": src["id"],
+                        "to": tgt["id"],
+                        "kind": kind,
+                        "label": str(body.get("label") or ""),
+                        "created_at": now_iso(),
+                    }
+                    edges = store.setdefault("edges", [])
+                    edges[:] = [
+                        e for e in edges
+                        if not (e.get("from") == src["id"] and e.get("to") == tgt["id"] and e.get("kind") == kind)
+                    ]
+                    edges.append(edge)
+                    save_store(store)
+                    self._send_json(HTTPStatus.CREATED, {"edge": {**edge, "source": "manual"}})
+                    return
+
+                m_next = re.match(r"^/api/conversations/([^/]+)/next$", path)
+                if m_next:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_next.group(1)), dataset["conversations"])
+                    text = str(body.get("text") or "").strip()
+                    if not text:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Text is required."})
+                        return
+                    entry = ensure_conv_entry(store, conv["id"])
+                    item = {
+                        "id": make_item_id(text),
+                        "text": text,
+                        "done": False,
+                        "created_at": now_iso(),
+                        "completed_at": None,
+                    }
+                    entry["next"].append(item)
+                    entry["updated_at"] = now_iso()
+                    save_store(store)
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.CREATED, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                m_accept = re.match(r"^/api/conversations/([^/]+)/next/accept-suggested$", path)
+                if m_accept:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_accept.group(1)), dataset["conversations"])
+                    entry = ensure_conv_entry(store, conv["id"])
+                    digest = store.get("digests", {}).get(conv["id"]) or {}
+                    existing = {n["text"].strip().lower() for n in entry["next"]}
+                    wanted_text = str(body.get("text") or "").strip()
+                    candidates = [wanted_text] if wanted_text else list(digest.get("suggested_next") or [])
+                    for s in candidates:
+                        st = str(s).strip()
+                        if st and st.lower() not in existing:
+                            entry["next"].append({
+                                "id": make_item_id(st),
+                                "text": st,
+                                "done": False,
+                                "created_at": now_iso(),
+                                "completed_at": None,
+                            })
+                            existing.add(st.lower())
+                    entry["updated_at"] = now_iso()
+                    save_store(store)
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.OK, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                m_digest = re.match(r"^/api/conversations/([^/]+)/digest$", path)
+                if m_digest:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_digest.group(1)), dataset["conversations"])
+                    run_digest_for_conv(conv, store, model=body.get("model") or None)
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.OK, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                m_log_queue = re.match(r"^/api/conversations/([^/]+)/log-queue$", path)
+                if m_log_queue:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_log_queue.group(1)), dataset["conversations"])
+                    queue_conv_for_eng_log(conv, force=bool(body.get("force", True)))
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.OK, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                m_distill = re.match(r"^/api/conversations/([^/]+)/distill$", path)
+                if m_distill:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_distill.group(1)), dataset["conversations"])
+                    report = distill_conv_now(
+                        conv,
+                        model=body.get("model") or None,
+                        sync_rules=bool(body.get("sync_rules", True)),
+                        promote_ledger=bool(body.get("sync_rules", True)),
+                    )
+                    updated = load_dataset(store=store)
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "detail": conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]),
+                            "distill": report,
+                        },
+                    )
+                    return
+
+                if path == "/api/eng-log/threads/close":
+                    entry_id = str(body.get("entry_id") or "").strip()
+                    thread_text = str(body.get("text") or "").strip()
+                    if not entry_id or not thread_text:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "entry_id and text are required."})
+                        return
+                    res = close_eng_log_thread(entry_id, thread_text, note=str(body.get("note") or ""))
+                    self._send_json(HTTPStatus.OK, {"status": "ok", "result": res})
+                    return
+
+                m_handoff = re.match(r"^/api/conversations/([^/]+)/handoff$", path)
+                if m_handoff:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_handoff.group(1)), dataset["conversations"])
+                    kind = "branch" if body.get("kind") == "branch" else "handoff"
+                    target_dir = str(body.get("dir") or conv["workspace_path"] or "")
+                    focus = str(body.get("focus") or "")
+                    next_ids = body.get("next_ids")
+                    selected = [str(x) for x in next_ids] if isinstance(next_ids, list) and next_ids else None
+                    model = str(body.get("model") or "").strip() or None
+                    effort = str(body.get("effort") or "").strip() or None
+                    mode = str(body.get("mode") or "").strip() or None
+                    include_eng_log = bool(body.get("include_eng_log", True))
+                    brief = build_handoff_brief(
+                        conv,
+                        kind=kind,
+                        focus=focus,
+                        selected_next_indices=selected,
+                        target_dir=target_dir,
+                        eng_log_state=dataset["eng_log"],
+                        include_eng_log=include_eng_log,
+                    )
+                    command = build_launch_command(
+                        brief,
+                        target_dir=target_dir,
+                        model=model,
+                        effort=effort,
+                        mode=mode,
+                    )
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "parent_id": conv["id"],
+                            "kind": kind,
+                            "target_dir": target_dir,
+                            "model": model,
+                            "brief": brief,
+                            "command": command,
+                        },
+                    )
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint."})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_PATCH(self) -> None:
+            if not self._check_local():
+                return
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                body = self._read_json()
+                dataset = load_dataset()
+                store = dataset["store"]
+
+                m_item = re.match(r"^/api/conversations/([^/]+)/next/([^/]+)$", path)
+                if m_item:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_item.group(1)), dataset["conversations"])
+                    item_id = urllib.parse.unquote(m_item.group(2))
+                    entry = ensure_conv_entry(store, conv["id"])
+                    target = _find_next_item(entry["next"], item_id)
+                    if not target:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Next item not found."})
+                        return
+                    if "done" in body:
+                        target["done"] = bool(body["done"])
+                        target["completed_at"] = now_iso() if target["done"] else None
+                    if "text" in body and str(body["text"]).strip():
+                        target["text"] = str(body["text"]).strip()
+                    entry["updated_at"] = now_iso()
+                    save_store(store)
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.OK, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                m_conv = re.match(r"^/api/conversations/([^/]+)$", path)
+                if m_conv:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_conv.group(1)), dataset["conversations"])
+                    entry = ensure_conv_entry(store, conv["id"])
+                    if "status" in body:
+                        st = body["status"]
+                        if st is None or st == "" or st == "auto":
+                            entry["status"] = None
+                        elif st in VALID_STATUSES:
+                            entry["status"] = st
+                        else:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid status: {st}"})
+                            return
+                    if "priority" in body and body["priority"] in VALID_PRIORITIES:
+                        entry["priority"] = body["priority"]
+                    if "summary" in body:
+                        entry["summary"] = str(body["summary"] or "")
+                    if "notes" in body:
+                        entry["notes"] = str(body["notes"] or "")
+                    if "tags" in body and isinstance(body["tags"], list):
+                        clean_tags: list[str] = []
+                        for t in body["tags"]:
+                            ts = str(t).strip()
+                            if ts and ts not in clean_tags:
+                                clean_tags.append(ts)
+                        entry["tags"] = clean_tags
+                    entry["updated_at"] = now_iso()
+                    save_store(store)
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.OK, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint."})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+        def do_DELETE(self) -> None:
+            if not self._check_local():
+                return
+            path = urllib.parse.urlparse(self.path).path
+            try:
+                dataset = load_dataset()
+                store = dataset["store"]
+
+                if path == "/api/links":
+                    body = self._read_json()
+                    f_raw = str(body.get("from") or "")
+                    t_raw = str(body.get("to") or "")
+                    kind = body.get("kind")
+                    edge_id = str(body.get("id") or "")
+                    edges = store.setdefault("edges", [])
+                    before = len(edges)
+                    if edge_id:
+                        edges[:] = [e for e in edges if e.get("id") != edge_id]
+                    else:
+                        src = resolve_conv_id(f_raw, dataset["conversations"])["id"]
+                        tgt = resolve_conv_id(t_raw, dataset["conversations"])["id"]
+                        edges[:] = [
+                            e for e in edges
+                            if not (
+                                e.get("from") == src
+                                and e.get("to") == tgt
+                                and (not kind or e.get("kind") == kind)
+                            )
+                        ]
+                    save_store(store)
+                    self._send_json(HTTPStatus.OK, {"removed": before - len(edges)})
+                    return
+
+                m_item = re.match(r"^/api/conversations/([^/]+)/next/([^/]+)$", path)
+                if m_item:
+                    conv = resolve_conv_id(urllib.parse.unquote(m_item.group(1)), dataset["conversations"])
+                    item_id = urllib.parse.unquote(m_item.group(2))
+                    entry = ensure_conv_entry(store, conv["id"])
+                    target = _find_next_item(entry["next"], item_id)
+                    if not target:
+                        self._send_json(HTTPStatus.NOT_FOUND, {"error": "Next item not found."})
+                        return
+                    entry["next"].remove(target)
+                    entry["updated_at"] = now_iso()
+                    save_store(store)
+                    updated = load_dataset(store=store)
+                    self._send_json(HTTPStatus.OK, conv_detail_json(updated["conversations"][conv["id"]], updated["edges"]))
+                    return
+
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "Unknown API endpoint."})
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+
+    return Handler
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    dist_dir = get_ui_dist_dir()
+    handler_cls = make_http_handler(dist_dir)
+    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler_cls)
+    actual_port = server.server_address[1]
+    url = f"http://127.0.0.1:{actual_port}"
+    print(f"agy-conversations UI running at {url} (Ctrl+C to stop)")
+    if not dist_dir.is_dir():
+        print(f"Note: {dist_dir} not found — run `make ui-build` to compile the Svelte 5 SPA.")
+    if not args.no_open and dist_dir.is_dir():
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+# ── Argument Parser ──────────────────────────────────────────────────────────
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agy-conversations",
+        description="Manage Antigravity conversations across projects, graphs, next steps, and handoffs.",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    def add_common_output(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--json", action="store_true", help="Output structured JSON.")
+        p.add_argument("--no-color", action="store_true", help="Disable ANSI colors.")
+
+    # list
+    p_list = sub.add_parser("list", help="List conversations with workspace, cost, turns, next steps, and links.")
+    p_list.add_argument("--project", help="Filter by project or workspace substring.")
+    p_list.add_argument("--dir", help="Filter by workspace directory path.")
+    p_list.add_argument("--here", action="store_true", help="Filter to conversations in the current directory.")
+    p_list.add_argument("--status", help="Filter by status (comma-separated).")
+    p_list.add_argument("--tag", help="Filter by tag.")
+    p_list.add_argument("--model", help="Filter by model substring.")
+    p_list.add_argument("--has-next", action="store_true", help="Only show conversations with open next items.")
+    p_list.add_argument("--stale-digest", action="store_true", help="Only show conversations needing a digest.")
+    p_list.add_argument(
+        "--eng-log",
+        choices=("logged", "queued", "failed", "appended", "skipped", "unlogged"),
+        help="Filter by engineering-log capture status.",
+    )
+    p_list.add_argument("--all", action="store_true", help="Include archived and empty conversations.")
+    p_list.add_argument("--include-internal", action="store_true", help="Include internal digest conversations.")
+    p_list.add_argument("--sort", choices=("age", "cost", "tokens", "turns", "context", "size", "title"), default="age")
+    p_list.add_argument("--group", choices=("none", "project", "status"), default="none")
+    p_list.add_argument("--limit", type=int, default=0, help="Maximum rows to show (0 for all).")
+    p_list.add_argument("-v", "--verbose", action="store_true", help="Show summary and top next item under each row.")
+    p_list.add_argument("--compact", action="store_true", help="Compact single-line output.")
+    add_common_output(p_list)
+
+    # show
+    p_show = sub.add_parser("show", help="Show full dossier for a conversation.")
+    p_show.add_argument("id", help="Conversation ID or prefix.")
+    add_common_output(p_show)
+
+    # search
+    p_search = sub.add_parser("search", help="Search conversations across transcripts, notes, tags, and digests.")
+    p_search.add_argument("query", help="Search text.")
+    p_search.add_argument("--limit", type=int, default=20)
+    p_search.add_argument("--include-internal", action="store_true")
+    add_common_output(p_search)
+
+    # graph
+    p_graph = sub.add_parser("graph", help="Show conversation relationship graph.")
+    p_graph.add_argument("id", nargs="?", help="Optional conversation ID/prefix to center on.")
+    p_graph.add_argument("--all", action="store_true", help="Include isolated conversations.")
+    p_graph.add_argument("--dot", action="store_true", help="Output Graphviz DOT.")
+    p_graph.add_argument("--mermaid", action="store_true", help="Output Mermaid flowchart.")
+    add_common_output(p_graph)
+
+    # status
+    p_status = sub.add_parser("status", help="Set conversation status, priority, summary, or note.")
+    p_status.add_argument("id", help="Conversation ID or prefix.")
+    p_status.add_argument("status", help=f"One of: {', '.join(VALID_STATUSES)}, clear.")
+    p_status.add_argument("--priority", choices=VALID_PRIORITIES)
+    p_status.add_argument("--note", help="Replace manual note text.")
+    p_status.add_argument("--summary", help="Set manual one-line summary override.")
+
+    # tag
+    p_tag = sub.add_parser("tag", help="Add or remove tags (+tag to add, -tag to remove).")
+    p_tag.add_argument("id", help="Conversation ID or prefix.")
+    p_tag.add_argument("tags", nargs="+", help="Tags to add/remove.")
+
+    # next
+    p_next = sub.add_parser("next", help="Manage tracked next steps across conversations.")
+    p_next.add_argument("action", nargs="?", choices=("list", "add", "done", "undone", "rm", "accept"), default="list")
+    p_next.add_argument("id", nargs="?", help="Conversation ID or prefix.")
+    p_next.add_argument("rest", nargs="*", help="Item text or index/ID.")
+    p_next.add_argument("--all", action="store_true", help="Include completed items in list.")
+    p_next.add_argument("--project", help="Filter list by project substring.")
+    add_common_output(p_next)
+
+    # link / unlink
+    p_link = sub.add_parser("link", help="Create a manual edge between two conversations.")
+    p_link.add_argument("from_id", help="Source conversation ID or prefix.")
+    p_link.add_argument("to_id", help="Target conversation ID or prefix.")
+    p_link.add_argument("--kind", choices=VALID_EDGE_KINDS, default="relates")
+    p_link.add_argument("--label", default="")
+
+    p_unlink = sub.add_parser("unlink", help="Remove a manual edge between two conversations.")
+    p_unlink.add_argument("from_id", help="Source conversation ID or prefix.")
+    p_unlink.add_argument("to_id", help="Target conversation ID or prefix.")
+    p_unlink.add_argument("--kind", choices=VALID_EDGE_KINDS)
+
+    # digest
+    p_dig = sub.add_parser("digest", help="Generate cached AI digest(s) via agy -p.")
+    p_dig.add_argument("id", nargs="?", help="Conversation ID or prefix.")
+    p_dig.add_argument("--stale", action="store_true", help="Digest stale or missing idle conversations.")
+    p_dig.add_argument("--max", type=int, default=5, help="Maximum conversations to digest in batch.")
+    p_dig.add_argument("--force", action="store_true", help="Regenerate even if fresh.")
+    p_dig.add_argument("--model", help="Override digest model (default: gemini-4-hydrogen-low).")
+    p_dig.add_argument("--watch", nargs="?", const=300, type=int, metavar="SEC", help="Poll and digest stale idle sessions.")
+    p_dig.add_argument("--dry-run", action="store_true", help="Print the prompt without calling agy.")
+    add_common_output(p_dig)
+
+    # handoff / branch
+    for subname, help_txt in (
+        ("handoff", "Build or launch a fresh-context handoff conversation linked to parent."),
+        ("branch", "Build or launch an exploratory branch conversation linked to parent."),
+    ):
+        p_hb = sub.add_parser(subname, help=help_txt)
+        p_hb.add_argument("id", help="Parent conversation ID or prefix.")
+        p_hb.add_argument("--model", help="Model for the new conversation.")
+        p_hb.add_argument("--effort", help="Reasoning effort for the new conversation.")
+        p_hb.add_argument("--mode", help="Execution mode (accept-edits, auto, plan).")
+        p_hb.add_argument("--dir", help="Target workspace directory.")
+        p_hb.add_argument("--focus", help="Focus instruction for the new conversation.")
+        p_hb.add_argument("--next", action="append", help="Specific next item index/ID to carry forward (repeatable).")
+        p_hb.add_argument("--no-eng-log", action="store_true", help="Omit engineering-log traps and guardrails from the brief.")
+        p_hb.add_argument("--copy", action="store_true", help="Copy brief to clipboard via pbcopy.")
+        p_hb.add_argument("--launch", action="store_true", help="Launch agy interactively with the brief.")
+        p_hb.add_argument("--dry-run", action="store_true", help="Print brief and command without launching.")
+        add_common_output(p_hb)
+
+    # log-queue / distill / close-thread
+    p_lq = sub.add_parser("log-queue", help="Queue a conversation for engineering-log distillation.")
+    p_lq.add_argument("id", help="Conversation ID or prefix.")
+    p_lq.add_argument("--force", action="store_true", help="Allow re-queuing previously skipped or failed conversations.")
+    add_common_output(p_lq)
+
+    p_ds = sub.add_parser("distill", help="Distill a conversation into engineering-log immediately.")
+    p_ds.add_argument("id", help="Conversation ID or prefix.")
+    p_ds.add_argument("--model", help="Optional headless agy model override.")
+    p_ds.add_argument("--no-sync-rules", action="store_true", help="Skip sync-rules and ledger promotion after distilling.")
+    add_common_output(p_ds)
+
+    p_ct = sub.add_parser("close-thread", help="Close an open_threads item on an engineering-log entry.")
+    p_ct.add_argument("entry_id", help="Engineering-log entry ID.")
+    p_ct.add_argument("thread_text", help="Exact open thread text to close.")
+    p_ct.add_argument("--note", default="", help="Optional addendum note.")
+    add_common_output(p_ct)
+
+    # resume
+    p_res = sub.add_parser("resume", help="Resume a conversation in its original workspace.")
+    p_res.add_argument("id", help="Conversation ID or prefix.")
+    p_res.add_argument("--model", help="Optional model override.")
+    p_res.add_argument("--effort", help="Optional effort override.")
+    p_res.add_argument("--mode", help="Optional mode override.")
+    p_res.add_argument("--print-cmd", action="store_true", help="Print command instead of executing.")
+
+    # ui / serve
+    for subname in ("ui", "serve"):
+        p_ui = sub.add_parser(subname, help="Start the local-only Svelte 5 conversation workbench web UI.")
+        p_ui.add_argument("--port", type=int, default=4410)
+        p_ui.add_argument("--no-open", action="store_true", help="Do not auto-open browser.")
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw = list(sys.argv[1:] if argv is None else argv)
+    known = {
+        "list", "show", "search", "graph", "status", "tag", "next",
+        "link", "unlink", "digest", "handoff", "branch", "resume",
+        "log-queue", "distill", "close-thread",
+        "ui", "serve", "-h", "--help",
+    }
+    if not raw or raw[0] not in known:
+        raw = ["list"] + raw
+    elif raw[0] == "tag" and len(raw) >= 3 and "-h" not in raw[1:3] and "--help" not in raw[1:3] and "--" not in raw:
+        raw = raw[:2] + ["--"] + raw[2:]
+
+    parser = build_parser()
+    args = parser.parse_args(raw)
+    cmd = args.command or "list"
+
+    dispatch = {
+        "list": cmd_list,
+        "show": cmd_show,
+        "search": cmd_search,
+        "graph": cmd_graph,
+        "status": cmd_status,
+        "tag": cmd_tag,
+        "next": cmd_next,
+        "link": cmd_link,
+        "unlink": cmd_unlink,
+        "digest": cmd_digest,
+        "handoff": lambda a: _cmd_handoff_or_branch(a, "handoff"),
+        "branch": lambda a: _cmd_handoff_or_branch(a, "branch"),
+        "resume": cmd_resume,
+        "log-queue": cmd_log_queue,
+        "distill": cmd_distill,
+        "close-thread": cmd_close_thread,
+        "ui": cmd_ui,
+        "serve": cmd_ui,
+    }
+    return dispatch[cmd](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

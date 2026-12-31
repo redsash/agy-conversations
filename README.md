@@ -1,0 +1,75 @@
+# agy-conversations
+
+Conversation manager, relationship graph, handoff engine, and local Svelte 5 workbench UI for the Antigravity CLI (`agy`).
+
+## Features
+
+- **Zero-dependency Python CLI** (`bin/agy-conversations`) that inspects Antigravity CLI and Desktop conversation histories, token/cost estimates, context pressure, and tracked next steps.
+- **Relationship graph & handoffs** across conversations (`handoff`, `branch`, `relates`, `blocks`, `spawned`, `supersedes`) with terminal, Graphviz DOT, and Mermaid output.
+- **AI digests & `engineering-log` integration** for cached session summaries, suggested next actions, distillation queuing, and closing open threads.
+- **Local-only Svelte 5 workbench UI** (`ui/`) served on `127.0.0.1` with session browser, inspector drawer, next queue, relationship graph, and handoff modal.
+
+## Requirements
+
+- Python 3.10+
+- Antigravity `agy` CLI (required for `digest`, `handoff --launch`, `branch --launch`, `resume`, and `distill`)
+- Node.js and `pnpm` (required only to build or develop `ui/`)
+
+## Quick Start
+
+```bash
+git clone git@github.com:redsash/agy-conversations.git
+cd agy-conversations
+
+# Build the Svelte 5 static UI bundle
+make ui-build
+
+# Symlink bin/agy-conversations into ~/.local/bin
+make install
+
+# Run the CLI and launch the local web workbench
+agy-conversations
+agy-conversations ui
+```
+
+By default `make install` links into `~/.local/bin`; override with `make install PREFIX=/path/to/prefix` or `BINDIR=/path/to/bin`.
+
+## CLI Commands
+
+- `list` — List conversations with workspace, cost, turns, next steps, and links (default command).
+- `show <id>` — Show the full dossier for a conversation.
+- `search <query>` — Search across transcripts, notes, tags, and digests.
+- `graph [id]` — Render the conversation relationship graph (ASCII, `--dot`, or `--mermaid`).
+- `status <id> <status>` — Set status, priority, summary, or manual note.
+- `tag <id> <+tag|-tag ...>` — Add or remove tags.
+- `next [list|add|done|undone|rm|accept]` — Manage tracked next steps across conversations.
+- `link` / `unlink` — Create or remove manual relationship edges.
+- `digest [id]` — Generate cached AI digests via `agy -p`.
+- `handoff` / `branch` — Build or launch a linked fresh-context handoff or exploratory branch.
+- `log-queue` / `distill` / `close-thread` — Integrate with `engineering-log` capture and distillation.
+- `resume <id>` — Resume a conversation in its original workspace.
+- `ui` / `serve` — Start the local-only Svelte 5 web workbench (`http://127.0.0.1:4410` by default).
+
+Run `agy-conversations <command> --help` for full flags.
+
+## Environment Variables
+
+| Variable | Purpose |
+| --- | --- |
+| `AGY_CONVERSATIONS_HOME` | Override state directory (default: `~/.gemini/config/agy-conversations`) |
+| `AGY_CONVERSATIONS_UI_DIR` | Override built UI static directory (default: `ui/dist` relative to the repo) |
+| `AGY_USAGE_PRICING` | Override path to `agy-usage-pricing.json` rate table (also checks adjacent script dir, repo root, `~/.local/bin/`, and `~/.gemini/config/`) |
+| `XDG_CACHE_HOME` | Override cache directory for metrics cache (default: `~/.cache`) |
+| `ENGINEERING_LOG_DIR` | Optional override for `engineering-log` directory |
+| `ENGINEERING_LOG_SCRIPT` | Optional override for `eng_log.py` path |
+
+## Development
+
+```bash
+make lint      # Check Python syntax
+make test      # Run unit and integration tests
+make ui-build  # Install UI dependencies (frozen lockfile) and build ui/dist
+make ui-check  # Run svelte-check
+make ui-dev    # Start the Vite dev server (proxies /api to 127.0.0.1:4410)
+make check     # Run lint, test, ui-build, and ui-check
+```
