@@ -1,6 +1,6 @@
 # How `agy-conversations` Was Built
 
-> **TL;DR:** **~45–60 minutes of active time** across 4 short bursts over 12 calendar days (Dec 18–31, 2026) produced **10,258 lines of tested code** — a zero-dependency Python 3 CLI + localhost REST server, a Svelte 5 + TypeScript SPA, hermetic unit/integration tests, and GitHub Actions CI.
+> **TL;DR:** **~45–60 minutes of active time** across 4 short bursts over 12 calendar days (Dec 18–31, 2026) produced the initial standalone release (**10,258 lines**), and a follow-up Dec 31 polish pass brought the codebase to **11,210 lines of tested code** — a zero-dependency Python 3 CLI + localhost REST server, a Svelte 5 + TypeScript SPA, hermetic unit/integration tests, and GitHub Actions CI.
 >
 > Out of the original 20-minute burst, **10 minutes went into answering 4 architecture questions**. The working ~8,600-line v1 was built immediately afterward in **~8–9 minutes**.
 
@@ -78,14 +78,15 @@ The agent asked one quick question about splitting the new tool into its own com
 | **2. `engineering-log` integration** (`3bad3d5`) | Dec 23–27 | **~24 min** *(shared w/ hook work)* | 6 prompts / 177 tools *(combined)* | +766 lines CLI/API, +636 lines UI, +313 lines tests, `CACHE_VERSION = 2` automation filtering |
 | **3. Svelte 5 dep bump & deprecation fixes** (`1ceb6c5`, `cd47d04`) | Dec 31 | **~8 min** | — | Upgraded `svelte`/`svelte-check`, migrated `class:` and `@const` deprecations across 6 components |
 | **4. Standalone repo extraction** (`6f05059`, `86b5c25`) | Dec 31 | **~4 min** | 1 prompt (+ 3 Q&A choices) / 62 tools | Extracted to public `redsash/agy-conversations`, added `Makefile`, `README.md`, GitHub Actions CI, PII audit, symlink migration |
+| **5. Transcript Markdown, 25/75 UI layout & auto-build** (`dca5d25`, `fb3e0f8`) | Dec 31 | — | 2 commits | Full UUIDs in `list` output (wide/narrow/`--compact`); +207 lines CLI/API (`CACHE_VERSION = 3` multiline summary cache, on-demand `load_full_turns()`, SHA-256 `ui/dist/.build-hash` auto-rebuild, `--no-build`, removed `serve` alias); +577 lines UI (`markdown.ts` 292-line renderer, 25/75 split + compact list, default project grouping + grouped `j`/`k` nav, persistent `Truncate` toggle); +168 lines tests |
 
-### Final Codebase Footprint
+### Current Codebase Footprint
 
-Excluding `pnpm-lock.yaml` and repo config/docs: **10,258 lines**
+Excluding `pnpm-lock.yaml` and repo config/docs: **11,210 lines**
 
-- `bin/agy-conversations` — **4,226 lines** (zero-dependency Python 3 CLI + local HTTP API server)
-- `ui/src/` — **5,259 lines** (Svelte 5 + TypeScript + CSS workbench)
-- `tests/test_agy_conversations.py` — **773 lines** (hermetic CLI + live HTTP API integration tests)
+- `bin/agy-conversations` — **4,433 lines** (zero-dependency Python 3 CLI + local HTTP API server)
+- `ui/src/` — **5,836 lines** (Svelte 5 + TypeScript + CSS workbench, including the 292-line zero-dependency Markdown renderer)
+- `tests/test_agy_conversations.py` — **941 lines** (hermetic CLI + live HTTP API integration tests)
 
 ### Model & Token Profile
 
@@ -113,6 +114,14 @@ It wasn't a flawless straight line — here are the real snags hit and how they 
    - Fixed by also checking the unresolved `Path(__file__).parent` and `~/.local/bin/agy-usage-pricing.json`, while keeping tests hermetic via overridden `HOME`.
 5. **Preventing untracked file leakage when going public**
    - `tools/agy-conversations-ui/` contained an untracked `.dir_bash_history` alongside `node_modules/` and `dist/`. Copying exclusively via `git ls-files` excluded all untracked artifacts before the public repo was created, confirmed by a PII/secret scan with 0 findings.
+6. **Slim overview cache vs. full Markdown transcripts**
+   - The overview cache (`metrics-v1.json`) originally flattened whitespace and truncated turns to 600 characters, which broke Markdown structure and clipped long replies.
+   - Fixed by bumping `CACHE_VERSION = 3` with multiline-safe truncation (`truncate_multiline`) for overview summaries while streaming full untruncated turns on demand from `transcript_full.jsonl` inside `conv_detail_json()`.
+7. **Stale `ui/dist` bundles after `git pull`**
+   - Because `ui/dist/` is gitignored and mtime-only checks break across git checkouts, launching `agy-conversations ui` could silently serve an outdated frontend.
+   - Fixed via SHA-256 content hashing over UI config and source files stored in `ui/dist/.build-hash` (with mtime fallback) and automatic `pnpm` rebuilds on launch.
+8. **Svelte 5 scoped CSS and safe `{@html}` Markdown rendering**
+   - Rendering Markdown via `{@html renderMarkdown(...)}` required `:global(...)` selectors inside Svelte's scoped `<style>` blocks and escaping all raw HTML before link/emphasis transforms so transcript text cannot inject markup.
 
 ---
 
