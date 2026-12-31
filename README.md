@@ -8,7 +8,7 @@ Conversation manager, relationship graph, handoff engine, and local Svelte 5 wor
 
 - **Zero-dependency Python CLI** (`bin/agy-conversations`) that inspects Antigravity CLI and Desktop conversation histories, token/cost estimates, context pressure, and tracked next steps, printing full copy-pasteable conversation UUIDs across wide, narrow, and `--compact` `list` layouts.
 - **Relationship graph & handoffs** across conversations (`handoff`, `branch`, `relates`, `blocks`, `spawned`, `supersedes`) with terminal, Graphviz DOT, and Mermaid output.
-- **AI digests & `engineering-log` integration** for cached session summaries, suggested next actions, distillation queuing, and closing open threads.
+- **AI digests & [`engineering-log`](https://github.com/redsash/skills-enzebot) integration** for cached session summaries, suggested next actions, distillation queuing, and closing open threads.
 - **Local-only Svelte 5 workbench UI** (`ui/`) served on `127.0.0.1` with project-grouped sessions, a 25/75 split inspector with full untruncated Markdown transcript rendering, next queue, interactive relationship graph, handoff modal, and automatic stale-bundle rebuilds on launch.
 
 ## Requirements
@@ -16,6 +16,7 @@ Conversation manager, relationship graph, handoff engine, and local Svelte 5 wor
 - Python 3.10+
 - Antigravity `agy` CLI (required for `digest`, `handoff --launch`, `branch --launch`, `resume`, and `distill`)
 - Node.js and `pnpm` (required only to build or develop `ui/`)
+- Optional: the [`engineering-log` skill from `redsash/skills-enzebot`](https://github.com/redsash/skills-enzebot) (`npx skills add redsash/skills-enzebot`) for `log-queue`, `distill`, and `close-thread`
 
 ## Quick Start
 
