@@ -2,6 +2,8 @@
 
 Conversation manager, relationship graph, handoff engine, and local Svelte 5 workbench UI for the Antigravity CLI (`agy`).
 
+> Curious how this utility was built (original prompt, design Q&A, timeline, snags, and takeaways)? See [docs/HOW-IT-WAS-BUILT.md](docs/HOW-IT-WAS-BUILT.md).
+
 ## Features
 
 - **Zero-dependency Python CLI** (`bin/agy-conversations`) that inspects Antigravity CLI and Desktop conversation histories, token/cost estimates, context pressure, and tracked next steps.
