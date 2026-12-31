@@ -522,20 +522,427 @@ def get_eng_log_dir() -> Path:
     return Path(raw).expanduser().resolve() if raw else (Path.home() / "engineering-log").resolve()
 
 
-def find_eng_log_script() -> Path | None:
-    env_script = os.environ.get("ENGINEERING_LOG_SCRIPT", "").strip()
-    candidates: list[Path] = []
-    if env_script:
-        candidates.append(Path(env_script).expanduser())
+def _safe_is_file(path: Path) -> bool:
+    try:
+        return path.is_file()
+    except OSError:
+        return False
+
+
+def _safe_is_dir(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _expand_path_str(raw: str, home: Path) -> Path:
+    s = raw.strip()
+    if "HOME" not in os.environ:
+        s = s.replace("${HOME}", str(home)).replace("$HOME", str(home))
+    s = os.path.expandvars(s)
+    if s == "~":
+        return home
+    if s.startswith("~/"):
+        return home / s[2:]
+    return Path(s).expanduser()
+
+
+def _probe_eng_log_file(path: Path) -> Path | None:
+    if _safe_is_file(path):
+        try:
+            return path.resolve()
+        except OSError:
+            return path
+    if _safe_is_dir(path):
+        for rel in (Path("scripts") / "eng_log.py", Path("eng_log.py")):
+            cand = path / rel
+            if _safe_is_file(cand):
+                try:
+                    return cand.resolve()
+                except OSError:
+                    return cand
+    return None
+
+
+def _find_in_skills_dir(skills_dir: Path, *, direct_only: bool = False) -> Path | None:
+    direct = skills_dir / "engineering-log" / "scripts" / "eng_log.py"
+    if _safe_is_file(direct):
+        try:
+            return direct.resolve()
+        except OSError:
+            return direct
+    if direct_only or not _safe_is_dir(skills_dir):
+        return None
+    try:
+        children = sorted(skills_dir.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        cand = child / "scripts" / "eng_log.py"
+        if _safe_is_file(cand):
+            try:
+                return cand.resolve()
+            except OSError:
+                return cand
+    return None
+
+
+def _find_in_plugins_dir(plugins_dir: Path) -> Path | None:
+    if not _safe_is_dir(plugins_dir):
+        return None
+    try:
+        children = sorted(plugins_dir.iterdir())
+    except OSError:
+        return None
+    for child in children:
+        found = _find_in_skills_dir(child / "skills")
+        if found is not None:
+            return found
+        direct = child / "engineering-log" / "scripts" / "eng_log.py"
+        if _safe_is_file(direct):
+            try:
+                return direct.resolve()
+            except OSError:
+                return direct
+    return None
+
+
+def _resolve_json_config_paths(
+    raw_path: str,
+    config_path: Path,
+    home: Path,
+    dot_parent: Path | None,
+    repo_root: Path | None,
+) -> list[Path]:
+    expanded = _expand_path_str(raw_path, home)
+    if expanded.is_absolute():
+        return [expanded]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for base in (config_path.parent, dot_parent, repo_root):
+        if base is None:
+            continue
+        cand = base / expanded
+        key = str(cand)
+        if key not in seen:
+            seen.add(key)
+            out.append(cand)
+    return out
+
+
+def _find_in_json_config(
+    config_path: Path,
+    *,
+    kind: str,
+    home: Path,
+    dot_parent: Path | None = None,
+    repo_root: Path | None = None,
+    visited: set[Path] | None = None,
+    depth: int = 0,
+) -> Path | None:
+    if depth > 8 or not _safe_is_file(config_path):
+        return None
+    try:
+        real = config_path.resolve()
+    except OSError:
+        return None
+    seen = visited if visited is not None else set()
+    if real in seen:
+        return None
+    seen.add(real)
+    try:
+        data = json.loads(real.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+
+    def extract_path(item: Any) -> str:
+        if isinstance(item, str):
+            return item.strip()
+        if isinstance(item, dict) and isinstance(item.get("path"), str):
+            return item["path"].strip()
+        return ""
+
+    entries = data.get("entries")
+    if isinstance(entries, list):
+        for item in entries:
+            raw = extract_path(item)
+            if not raw:
+                continue
+            for cand in _resolve_json_config_paths(raw, real, home, dot_parent, repo_root):
+                if kind == "skills":
+                    found = _probe_eng_log_file(cand) or _find_in_skills_dir(cand)
+                else:
+                    found = (
+                        _find_in_skills_dir(cand / "skills")
+                        or _find_in_plugins_dir(cand)
+                        or _probe_eng_log_file(cand)
+                    )
+                if found is not None:
+                    return found
+
+    inherits = data.get("inherits")
+    if isinstance(inherits, list):
+        for item in inherits:
+            raw = extract_path(item)
+            if not raw:
+                continue
+            for cand in _resolve_json_config_paths(raw, real, home, dot_parent, repo_root):
+                found = _find_in_json_config(
+                    cand,
+                    kind=kind,
+                    home=home,
+                    dot_parent=dot_parent,
+                    repo_root=repo_root,
+                    visited=seen,
+                    depth=depth + 1,
+                )
+                if found is not None:
+                    return found
+    return None
+
+
+def _iter_json_strings(obj: Any):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _iter_json_strings(v)
+    elif isinstance(obj, list):
+        for item in obj:
+            yield from _iter_json_strings(item)
+
+
+def _find_in_hooks_file(hooks_path: Path, *, home: Path) -> Path | None:
+    if not _safe_is_file(hooks_path):
+        return None
+    try:
+        data = json.loads(hooks_path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
+        return None
+    for text in _iter_json_strings(data):
+        if "eng_log.py" not in text:
+            continue
+        try:
+            tokens = shlex.split(text)
+        except ValueError:
+            tokens = re.findall(r'["\']?([^"\'\s;]*eng_log\.py)["\']?', text)
+        for tok in tokens:
+            if "eng_log.py" not in tok:
+                continue
+            cleaned = tok.strip().strip("\"'();&|")
+            if not cleaned:
+                continue
+            cand = _expand_path_str(cleaned, home)
+            if cand.name == "eng_log.py" and _safe_is_file(cand):
+                try:
+                    return cand.resolve()
+                except OSError:
+                    return cand
+    return None
+
+
+def _iter_workspace_ancestors(
+    start: Path, *, home: Path, max_depth: int = 12
+) -> tuple[list[Path], Path | None]:
+    try:
+        cur = start.expanduser().resolve()
+    except OSError:
+        return ([], None)
+    if _safe_is_file(cur):
+        cur = cur.parent
+    if not _safe_is_dir(cur):
+        return ([], None)
+    try:
+        home_resolved = home.resolve()
+    except OSError:
+        home_resolved = home
+
+    ancestors: list[Path] = []
+    repo_root: Path | None = None
+    for _ in range(max_depth):
+        if cur == home_resolved:
+            break
+        ancestors.append(cur)
+        try:
+            if (cur / ".git").exists():
+                repo_root = cur
+                break
+        except OSError:
+            pass
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return (ancestors, repo_root)
+
+
+def find_eng_log_script(
+    workspace_path: str | Path | None = None,
+    *,
+    _script_file: Path | None = None,
+) -> Path | None:
     home = Path.home()
-    candidates.extend([
-        home / ".gemini" / "config" / "skills" / "engineering-log" / "scripts" / "eng_log.py",
-        home / ".agents" / "skills" / "engineering-log" / "scripts" / "eng_log.py",
-        Path(__file__).resolve().parent.parent.parent / "skills-enzebot" / "engineering-log" / "scripts" / "eng_log.py",
+
+    # 1. Explicit env var override (file path, skill dir, or scripts/ dir)
+    env_script = os.environ.get("ENGINEERING_LOG_SCRIPT", "").strip()
+    if env_script:
+        found = _probe_eng_log_file(_expand_path_str(env_script, home))
+        if found is not None:
+            return found
+
+    # 2. Workspace-local skills, plugins, and JSON configs (walk up to repo root)
+    ws_starts: list[Path] = []
+    if workspace_path:
+        ws_starts.append(Path(workspace_path))
+    try:
+        ws_starts.append(Path.cwd())
+    except OSError:
+        pass
+
+    seen_ancestors: set[Path] = set()
+    ws_hooks_files: list[Path] = []
+    agent_dots = (".agents", ".agent", "_agents", "_agent")
+    extra_skill_dots = (".gemini", ".claude")
+    for start in ws_starts:
+        ancestors, repo_root = _iter_workspace_ancestors(start, home=home)
+        for anc in ancestors:
+            if anc in seen_ancestors:
+                continue
+            seen_ancestors.add(anc)
+            for dot in agent_dots:
+                dot_dir = anc / dot
+                if not _safe_is_dir(dot_dir):
+                    continue
+                found = _find_in_skills_dir(dot_dir / "skills")
+                if found is not None:
+                    return found
+                found = _find_in_plugins_dir(dot_dir / "plugins")
+                if found is not None:
+                    return found
+                found = _find_in_json_config(
+                    dot_dir / "skills.json",
+                    kind="skills",
+                    home=home,
+                    dot_parent=anc,
+                    repo_root=repo_root,
+                )
+                if found is not None:
+                    return found
+                found = _find_in_json_config(
+                    dot_dir / "plugins.json",
+                    kind="plugins",
+                    home=home,
+                    dot_parent=anc,
+                    repo_root=repo_root,
+                )
+                if found is not None:
+                    return found
+                ws_hooks_files.append(dot_dir / "hooks.json")
+            for dot in extra_skill_dots:
+                found = _find_in_skills_dir(anc / dot / "skills")
+                if found is not None:
+                    return found
+
+    # Global config dirs (deduplicated)
+    config_dirs: list[Path] = []
+    seen_cfg: set[str] = set()
+    for env_key in ("AGY_CONFIG_DIR", "GEMINI_CONFIG_DIR"):
+        raw_cfg = os.environ.get(env_key, "").strip()
+        if raw_cfg:
+            p = _expand_path_str(raw_cfg, home)
+            if str(p) not in seen_cfg:
+                seen_cfg.add(str(p))
+                config_dirs.append(p)
+    default_cfg = home / ".gemini" / "config"
+    if str(default_cfg) not in seen_cfg:
+        config_dirs.append(default_cfg)
+
+    xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    xdg_cfg_path = _expand_path_str(xdg_cfg, home) if xdg_cfg else home / ".config"
+
+    skill_roots: list[Path] = [cfg / "skills" for cfg in config_dirs]
+    skill_roots.extend([
+        home / ".gemini" / "antigravity" / "skills",
+        home / ".gemini" / "antigravity" / "global_skills",
+        home / ".gemini" / "antigravity-cli" / "skills",
+        home / ".gemini" / "skills",
+        home / ".agents" / "skills",
+        home / ".agent" / "skills",
+        home / ".claude" / "skills",
+        home / ".codex" / "skills",
+        xdg_cfg_path / "agents" / "skills",
+        home / ".gemini" / "antigravity-cli" / "builtin" / "skills",
+        home / ".gemini" / "antigravity" / "builtin" / "skills",
     ])
-    for cand in candidates:
-        if cand.is_file():
-            return cand.resolve()
+
+    # 3. Global direct paths (fast path — no directory listing)
+    for root in skill_roots:
+        found = _find_in_skills_dir(root, direct_only=True)
+        if found is not None:
+            return found
+
+    # 4. Global one-level skill scans, plugins, and JSON configs
+    for root in skill_roots:
+        found = _find_in_skills_dir(root, direct_only=False)
+        if found is not None:
+            return found
+
+    plugin_roots: list[Path] = [cfg / "plugins" for cfg in config_dirs]
+    plugin_roots.extend([
+        home / ".gemini" / "antigravity" / "plugins",
+        home / ".gemini" / "antigravity-cli" / "plugins",
+        home / ".claude" / "plugins",
+    ])
+    for pdir in plugin_roots:
+        found = _find_in_plugins_dir(pdir)
+        if found is not None:
+            return found
+
+    for cfg in config_dirs:
+        found = _find_in_json_config(cfg / "skills.json", kind="skills", home=home)
+        if found is not None:
+            return found
+        found = _find_in_json_config(cfg / "plugins.json", kind="plugins", home=home)
+        if found is not None:
+            return found
+
+    # 5. Hook / settings command fallback
+    hook_files: list[Path] = [cfg / "hooks.json" for cfg in config_dirs]
+    hook_files.extend([
+        home / ".gemini" / "settings.json",
+        home / ".gemini" / "antigravity-cli" / "settings.json",
+        home / ".claude" / "settings.json",
+    ])
+    hook_files.extend(ws_hooks_files)
+    for hf in hook_files:
+        found = _find_in_hooks_file(hf, home=home)
+        if found is not None:
+            return found
+
+    # 6. PATH & sibling checkout fallback
+    which_hit = shutil.which("eng_log.py")
+    if which_hit:
+        hit_path = Path(which_hit)
+        if _safe_is_file(hit_path):
+            try:
+                return hit_path.resolve()
+            except OSError:
+                return hit_path
+
+    sibling = (
+        (_script_file or Path(__file__)).resolve().parent.parent.parent
+        / "skills-enzebot"
+        / "engineering-log"
+        / "scripts"
+        / "eng_log.py"
+    )
+    if _safe_is_file(sibling):
+        try:
+            return sibling.resolve()
+        except OSError:
+            return sibling
     return None
 
 
@@ -560,9 +967,13 @@ def _merge_unique_eng_items(base: list[Any], extra: list[Any]) -> list[Any]:
     return out
 
 
-def load_eng_log_state(eng_dir: Path | None = None) -> dict[str, Any]:
+def load_eng_log_state(
+    eng_dir: Path | None = None,
+    *,
+    workspace_path: str | Path | None = None,
+) -> dict[str, Any]:
     resolved_dir = (eng_dir or get_eng_log_dir()).resolve()
-    script_path = find_eng_log_script()
+    script_path = find_eng_log_script(workspace_path=workspace_path)
     empty_state: dict[str, Any] = {
         "available": False,
         "dir": str(resolved_dir),
@@ -833,8 +1244,8 @@ def build_conv_eng_log_info(cid: str, eng_state: dict[str, Any]) -> dict[str, An
     }
 
 
-def _require_eng_log_script() -> Path:
-    script = find_eng_log_script()
+def _require_eng_log_script(workspace_path: str | Path | None = None) -> Path:
+    script = find_eng_log_script(workspace_path=workspace_path)
     if script is None:
         raise RuntimeError(
             "engineering-log script not found. Install the engineering-log skill or set ENGINEERING_LOG_SCRIPT."
@@ -843,7 +1254,7 @@ def _require_eng_log_script() -> Path:
 
 
 def queue_conv_for_eng_log(conv: dict[str, Any], *, force: bool = False) -> dict[str, Any]:
-    script = _require_eng_log_script()
+    script = _require_eng_log_script(workspace_path=conv.get("workspace_path") or None)
     eng_dir = get_eng_log_dir()
     eng_state = load_eng_log_state(eng_dir)
     cid = conv["id"]
@@ -900,7 +1311,7 @@ def distill_conv_now(
     sync_rules: bool = True,
     promote_ledger: bool = True,
 ) -> dict[str, Any]:
-    script = _require_eng_log_script()
+    script = _require_eng_log_script(workspace_path=conv.get("workspace_path") or None)
     eng_dir = get_eng_log_dir()
     eng_state = load_eng_log_state(eng_dir)
     cid = conv["id"]
@@ -924,8 +1335,14 @@ def distill_conv_now(
         raise RuntimeError(f"Invalid JSON from eng_log.py distill: {exc}") from exc
 
 
-def close_eng_log_thread(entry_id: str, thread_text: str, *, note: str = "") -> dict[str, Any]:
-    script = _require_eng_log_script()
+def close_eng_log_thread(
+    entry_id: str,
+    thread_text: str,
+    *,
+    note: str = "",
+    workspace_path: str | Path | None = None,
+) -> dict[str, Any]:
+    script = _require_eng_log_script(workspace_path=workspace_path)
     eng_dir = get_eng_log_dir()
     payload = {
         "note": note.strip() or "Closed from agy-conversations.",

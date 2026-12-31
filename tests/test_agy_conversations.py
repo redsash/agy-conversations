@@ -27,6 +27,9 @@ STRIPPED_ENV_VARS = {
     "AGY_CONVERSATIONS_HOME",
     "AGY_CONVERSATIONS_UI_DIR",
     "AGY_USAGE_PRICING",
+    "AGY_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "XDG_CONFIG_HOME",
     "ENGINEERING_LOG_DIR",
     "ENGINEERING_LOG_SCRIPT",
     "ENGINEERING_LOG_HOOK_SKIP",
@@ -935,6 +938,196 @@ class TestAgyConversations(unittest.TestCase):
             (dist_dir / "index.html").write_text("<!doctype html><title>old</title>", encoding="utf-8")
             hash_file.write_text("outdated-hash\n", encoding="utf-8")
             self.assertTrue(mod.ensure_ui_built(dist_dir, ui_dir=ui_dir))
+
+    def test_find_eng_log_script_discovery_locations(self) -> None:
+        loader = importlib.machinery.SourceFileLoader("agy_conversations_disc", str(SCRIPT))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+
+        def write_script(path: Path) -> Path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            return path.resolve()
+
+        def make_case_env(name: str) -> tuple[Path, Path, Path, dict[str, str]]:
+            base = self.root / f"disc-{name}"
+            fake_home = base / "home"
+            fake_cwd = base / "cwd"
+            fake_script = base / "repo" / "bin" / "agy-conversations"
+            fake_home.mkdir(parents=True, exist_ok=True)
+            fake_cwd.mkdir(parents=True, exist_ok=True)
+            fake_script.parent.mkdir(parents=True, exist_ok=True)
+            env = {
+                "HOME": str(fake_home),
+                "XDG_CONFIG_HOME": str(fake_home / ".config"),
+            }
+            return fake_home, fake_cwd, fake_script, env
+
+        def run_find(
+            fake_cwd: Path,
+            fake_script: Path,
+            env: dict[str, str],
+            workspace_path: str | Path | None = None,
+        ) -> Path | None:
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(mod.Path, "cwd", return_value=fake_cwd),
+                mock.patch.object(mod.shutil, "which", return_value=None),
+            ):
+                return mod.find_eng_log_script(workspace_path=workspace_path, _script_file=fake_script)
+
+        # Negative case: nothing installed
+        _, cwd, script_file, env = make_case_env("none")
+        self.assertIsNone(run_find(cwd, script_file, env))
+
+        # ENGINEERING_LOG_SCRIPT as file path and as skill directory path
+        home, cwd, script_file, env = make_case_env("env-override")
+        env_target = write_script(home / "custom-loc" / "engineering-log" / "scripts" / "eng_log.py")
+        env["ENGINEERING_LOG_SCRIPT"] = str(env_target)
+        self.assertEqual(run_find(cwd, script_file, env), env_target)
+        env["ENGINEERING_LOG_SCRIPT"] = str(home / "custom-loc" / "engineering-log")
+        self.assertEqual(run_find(cwd, script_file, env), env_target)
+
+        # ~/.gemini/antigravity/skills/engineering-log/scripts/eng_log.py
+        home, cwd, script_file, env = make_case_env("ag-skills")
+        ag_target = write_script(home / ".gemini" / "antigravity" / "skills" / "engineering-log" / "scripts" / "eng_log.py")
+        self.assertEqual(run_find(cwd, script_file, env), ag_target)
+
+        # ~/.gemini/antigravity/global_skills/engineering-log/scripts/eng_log.py
+        home, cwd, script_file, env = make_case_env("ag-global-skills")
+        gs_target = write_script(home / ".gemini" / "antigravity" / "global_skills" / "engineering-log" / "scripts" / "eng_log.py")
+        self.assertEqual(run_find(cwd, script_file, env), gs_target)
+
+        # ~/.gemini/config/plugins/my-bundle/skills/engineering-log/scripts/eng_log.py
+        home, cwd, script_file, env = make_case_env("plugin")
+        pl_target = write_script(home / ".gemini" / "config" / "plugins" / "my-bundle" / "skills" / "engineering-log" / "scripts" / "eng_log.py")
+        self.assertEqual(run_find(cwd, script_file, env), pl_target)
+
+        # ~/.gemini/config/skills.json with entries, recursive inherits, and cycle guard
+        home, cwd, script_file, env = make_case_env("skills-json")
+        cfg_dir = home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        shared_dir = home / "shared-skills"
+        sj_target = write_script(shared_dir / "engineering-log" / "scripts" / "eng_log.py")
+        inherited_json = cfg_dir / "inherited-skills.json"
+        skills_json = cfg_dir / "skills.json"
+        inherited_json.write_text(
+            json.dumps({
+                "inherits": [{"path": str(skills_json)}],
+                "entries": [{"path": str(shared_dir)}],
+            }),
+            encoding="utf-8",
+        )
+        skills_json.write_text(
+            json.dumps({
+                "inherits": [{"path": str(inherited_json)}],
+                "entries": [{"path": str(home / "empty-skills")}],
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_find(cwd, script_file, env), sj_target)
+
+        # Cycle-only skills.json returns None without recursing forever
+        skills_json.write_text(json.dumps({"inherits": [{"path": str(skills_json)}]}), encoding="utf-8")
+        self.assertIsNone(run_find(cwd, script_file, env))
+
+        # ~/.gemini/config/plugins.json with entries
+        home, cwd, script_file, env = make_case_env("plugins-json")
+        cfg_dir = home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        ext_plugins = home / "ext-plugins"
+        pj_target = write_script(ext_plugins / "bundle" / "skills" / "engineering-log" / "scripts" / "eng_log.py")
+        (cfg_dir / "plugins.json").write_text(
+            json.dumps({"entries": [{"path": str(ext_plugins)}]}),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_find(cwd, script_file, env), pj_target)
+
+        # ~/.gemini/config/hooks.json with $HOME/... and quoted path containing spaces
+        home, cwd, script_file, env = make_case_env("hooks-home")
+        cfg_dir = home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        hk_target = write_script(home / "opt" / "eng-log" / "scripts" / "eng_log.py")
+        (cfg_dir / "hooks.json").write_text(
+            json.dumps({
+                "eng": {
+                    "Stop": [{
+                        "type": "command",
+                        "command": 'python3 "$HOME/opt/eng-log/scripts/eng_log.py" hook --mode agy-stop',
+                    }]
+                }
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_find(cwd, script_file, env), hk_target)
+
+        home, cwd, script_file, env = make_case_env("hooks-spaces")
+        cfg_dir = home / ".gemini" / "config"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        sp_target = write_script(home / "My Skills" / "engineering-log" / "scripts" / "eng_log.py")
+        (cfg_dir / "hooks.json").write_text(
+            json.dumps({
+                "eng": {
+                    "Stop": [{
+                        "type": "command",
+                        "command": f"python3 '{sp_target}' hook --mode agy-stop",
+                    }]
+                }
+            }),
+            encoding="utf-8",
+        )
+        self.assertEqual(run_find(cwd, script_file, env), sp_target)
+
+        # Workspace-local .agents/skills/ discovered from nested subdir up to .git
+        home, cwd, script_file, env = make_case_env("workspace")
+        repo = home / "work" / "my-repo"
+        (repo / ".git").mkdir(parents=True, exist_ok=True)
+        nested = repo / "packages" / "app"
+        nested.mkdir(parents=True, exist_ok=True)
+        ws_target = write_script(repo / ".agents" / "skills" / "engineering-log" / "scripts" / "eng_log.py")
+        self.assertEqual(run_find(cwd, script_file, env, workspace_path=nested), ws_target)
+
+        # Renamed skill directory under ~/.gemini/config/skills/
+        home, cwd, script_file, env = make_case_env("renamed")
+        rn_target = write_script(home / ".gemini" / "config" / "skills" / "custom-eng-log" / "scripts" / "eng_log.py")
+        self.assertEqual(run_find(cwd, script_file, env), rn_target)
+
+        # End-to-end CLI log-queue without ENGINEERING_LOG_SCRIPT when installed under ~/.gemini/antigravity/skills/
+        eng_dir = self.root / "eng-log-autodisc"
+        self._seed_eng_log_store(eng_dir)
+        (eng_dir / "pending" / f"{self.id_c}.json").unlink()
+        cli_eng = (
+            self.home
+            / ".gemini"
+            / "antigravity"
+            / "skills"
+            / "engineering-log"
+            / "scripts"
+            / "eng_log.py"
+        )
+        cli_eng.parent.mkdir(parents=True, exist_ok=True)
+        cli_eng.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "store_dir = Path(args[args.index('--dir') + 1])\n"
+            "payload = json.loads(sys.stdin.read() or '{}')\n"
+            "cid = payload['conversationId']\n"
+            "(store_dir / 'pending').mkdir(parents=True, exist_ok=True)\n"
+            "(store_dir / 'pending' / f'{cid}.json').write_text(json.dumps({'conversation_id': cid, 'retry_count': 0}), encoding='utf-8')\n"
+            "print(json.dumps({'decision': 'allow'}))\n",
+            encoding="utf-8",
+        )
+        cli_eng.chmod(0o755)
+        cli_env = dict(self.env)
+        cli_env["ENGINEERING_LOG_DIR"] = str(eng_dir)
+        cli_env.pop("ENGINEERING_LOG_SCRIPT", None)
+        lq = run_cli(["log-queue", "cccc3333", "--json"], cli_env)
+        self.assertEqual(lq.returncode, 0, lq.stderr)
+        self.assertEqual(json.loads(lq.stdout)["status"], "queued")
 
 
 if __name__ == "__main__":
