@@ -12,6 +12,11 @@ export type EdgeKind = 'handoff' | 'branch' | 'relates' | 'blocks' | 'spawned' |
 
 export type Priority = 'high' | 'normal' | 'low';
 
+export interface NodePoint {
+  x: number;
+  y: number;
+}
+
 export interface NextItem {
   id: string;
   text: string;
@@ -233,6 +238,7 @@ export interface OverviewResponse {
   stats: OverviewStats;
   conversations: ConversationSummary[];
   edges: GraphEdge[];
+  graph_layout: Record<string, NodePoint>;
   next_queue: NextQueueEntry[];
   eng_log_threads: EngLogThreadEntry[];
 }

@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Icons from './Icons.svelte';
   import { contextPct, fmtTokens, fmtUsd } from './format';
-  import type { ConversationStatus, ConversationSummary, EngLogStatus } from './types';
+  import type { ConversationStatus, ConversationSummary, EngLogStatus, Priority } from './types';
 
   interface Props {
     conversations: ConversationSummary[];
@@ -9,7 +10,6 @@
     selectedId: string | null;
     searchQuery: string;
     engLogAvailable?: boolean;
-    compact?: boolean;
     onSelect: (id: string) => void;
   }
 
@@ -19,21 +19,66 @@
     selectedId,
     searchQuery,
     engLogAvailable = false,
-    compact = false,
     onSelect
   }: Props = $props();
 
-  type SortKey = 'age' | 'cost' | 'context' | 'turns' | 'title';
-  type GroupKey = 'none' | 'project' | 'status';
+  type SortKey = 'age' | 'priority' | 'cost' | 'context' | 'turns' | 'title';
+  type GroupKey = 'none' | 'project' | 'status' | 'priority';
+
+  const PREFS_STORAGE_KEY = 'agy-conv-sessions-prefs-v1';
+  const PRIORITY_OPTIONS: Priority[] = ['high', 'normal', 'low'];
+  const PRIORITY_RANK: Record<Priority, number> = { high: 0, normal: 1, low: 2 };
+  const PRIORITY_GROUP_LABEL: Record<Priority, string> = {
+    high: 'High priority',
+    normal: 'Normal priority',
+    low: 'Low priority'
+  };
 
   let projectFilter = $state('');
   let statusFilter = $state<ConversationStatus | ''>('');
+  let priorityFilter = $state<Priority | ''>('');
   let engLogFilter = $state<EngLogStatus | ''>('');
   let hasNextOnly = $state(false);
   let showArchived = $state(false);
   let showEmpty = $state(false);
   let sortBy = $state<SortKey>('age');
   let groupBy = $state<GroupKey>('project');
+
+  onMount(() => {
+    try {
+      const raw = localStorage.getItem(PREFS_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<{ sortBy: SortKey; groupBy: GroupKey }>;
+      if (
+        parsed.sortBy === 'age' ||
+        parsed.sortBy === 'priority' ||
+        parsed.sortBy === 'cost' ||
+        parsed.sortBy === 'context' ||
+        parsed.sortBy === 'turns' ||
+        parsed.sortBy === 'title'
+      ) {
+        sortBy = parsed.sortBy;
+      }
+      if (
+        parsed.groupBy === 'none' ||
+        parsed.groupBy === 'project' ||
+        parsed.groupBy === 'status' ||
+        parsed.groupBy === 'priority'
+      ) {
+        groupBy = parsed.groupBy;
+      }
+    } catch {
+      // ignore storage errors
+    }
+  });
+
+  function savePrefs() {
+    try {
+      localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify({ sortBy, groupBy }));
+    } catch {
+      // ignore storage errors
+    }
+  }
 
   const ENG_LOG_OPTIONS: EngLogStatus[] = ['logged', 'queued', 'failed', 'appended', 'skipped', 'unlogged'];
 
@@ -55,6 +100,7 @@
       if (!showEmpty && c.is_empty && !c.notes && c.open_next_count === 0) return false;
       if (projectFilter && c.project_name !== projectFilter) return false;
       if (statusFilter && c.status !== statusFilter) return false;
+      if (priorityFilter && (c.priority || 'normal') !== priorityFilter) return false;
       if (engLogFilter && (c.eng_log?.status ?? '') !== engLogFilter) return false;
       if (hasNextOnly && c.open_next_count === 0) return false;
       if (q) {
@@ -66,6 +112,11 @@
 
     list.sort((a, b) => {
       switch (sortBy) {
+        case 'priority':
+          return (
+            (PRIORITY_RANK[a.priority] ?? 1) - (PRIORITY_RANK[b.priority] ?? 1) ||
+            b.last_modified_ts - a.last_modified_ts
+          );
         case 'cost':
           return b.est_cost_usd - a.est_cost_usd || b.last_modified_ts - a.last_modified_ts;
         case 'context':
@@ -87,23 +138,36 @@
     }
     const map = new Map<string, ConversationSummary[]>();
     for (const c of filtered) {
-      const key = groupBy === 'project' ? c.project_name : c.status;
+      const key =
+        groupBy === 'project'
+          ? c.project_name
+          : groupBy === 'priority'
+            ? c.priority || 'normal'
+            : c.status;
       const bucket = map.get(key);
       if (bucket) bucket.push(c);
       else map.set(key, [c]);
     }
-    return [...map.entries()]
-      .sort(([a], [b]) => a.localeCompare(b))
-      .map(([label, items]) => ({
-        label,
-        items,
-        cost: items.reduce((s, x) => s + x.est_cost_usd, 0)
-      }));
+    const entries = [...map.entries()];
+    if (groupBy === 'priority') {
+      entries.sort(
+        ([a], [b]) =>
+          (PRIORITY_RANK[a as Priority] ?? 1) - (PRIORITY_RANK[b as Priority] ?? 1)
+      );
+    } else {
+      entries.sort(([a], [b]) => a.localeCompare(b));
+    }
+    return entries.map(([key, items]) => ({
+      label: groupBy === 'priority' ? (PRIORITY_GROUP_LABEL[key as Priority] ?? key) : key,
+      items,
+      cost: items.reduce((s, x) => s + x.est_cost_usd, 0)
+    }));
   });
 
   function clearFilters() {
     projectFilter = '';
     statusFilter = '';
+    priorityFilter = '';
     engLogFilter = '';
     hasNextOnly = false;
     showArchived = false;
@@ -111,7 +175,15 @@
   }
 
   let hasActiveFilters = $derived(
-    Boolean(projectFilter || statusFilter || engLogFilter || hasNextOnly || showArchived || showEmpty)
+    Boolean(
+      projectFilter ||
+        statusFilter ||
+        priorityFilter ||
+        engLogFilter ||
+        hasNextOnly ||
+        showArchived ||
+        showEmpty
+    )
   );
 
   let visibleOrder = $derived(grouped.flatMap((g) => g.items));
@@ -138,14 +210,14 @@
 
 <svelte:window onkeydown={handleKeyNav} />
 
-<section class={['sessions-shell', compact && 'is-compact']} aria-label="Conversations list">
+<section class="sessions-shell" aria-label="Conversations list">
   <div class="toolbar">
     <div class="filters-row">
       <label class="control-inline">
         <span class="sr-only">Filter by project</span>
         <select class="select" bind:value={projectFilter} name="project-filter">
           <option value="">All projects ({projects.length})</option>
-          {#each projects as p}
+          {#each projects as p (p)}
             <option value={p}>{p}</option>
           {/each}
         </select>
@@ -155,8 +227,18 @@
         <span class="sr-only">Filter by status</span>
         <select class="select" bind:value={statusFilter} name="status-filter">
           <option value="">All statuses</option>
-          {#each STATUS_OPTIONS as st}
+          {#each STATUS_OPTIONS as st (st)}
             <option value={st}>{st}</option>
+          {/each}
+        </select>
+      </label>
+
+      <label class="control-inline">
+        <span class="sr-only">Filter by priority</span>
+        <select class="select" bind:value={priorityFilter} name="priority-filter">
+          <option value="">All priorities</option>
+          {#each PRIORITY_OPTIONS as pr (pr)}
+            <option value={pr}>{pr}</option>
           {/each}
         </select>
       </label>
@@ -208,17 +290,19 @@
     <div class="sort-row">
       <label class="control-label">
         <span>Group</span>
-        <select class="select" bind:value={groupBy} name="group-by">
+        <select class="select" bind:value={groupBy} name="group-by" onchange={savePrefs}>
           <option value="none">Flat</option>
           <option value="project">Project</option>
           <option value="status">Status</option>
+          <option value="priority">Priority</option>
         </select>
       </label>
 
       <label class="control-label">
         <span>Sort</span>
-        <select class="select" bind:value={sortBy} name="sort-by">
+        <select class="select" bind:value={sortBy} name="sort-by" onchange={savePrefs}>
           <option value="age">Recent</option>
+          <option value="priority">Priority</option>
           <option value="cost">Cost</option>
           <option value="context">Context</option>
           <option value="turns">Turns</option>
@@ -248,19 +332,18 @@
           </div>
         {/if}
 
-        <table class={['conv-table', compact && 'compact']}>
+        <table class="conv-table">
           <thead>
             <tr>
               <th class="col-title">Conversation</th>
-              {#if !compact}
-                <th class="col-status">Status</th>
-                <th class="col-project">Project</th>
-                <th class="col-num">Turns</th>
-                <th class="col-ctx">Context</th>
-                <th class="col-num">Cost</th>
-                <th class="col-num">Next</th>
-                <th class="col-num">Age</th>
-              {/if}
+              <th class="col-status">Status</th>
+              <th class="col-priority">Priority</th>
+              <th class="col-project">Project</th>
+              <th class="col-num col-turns">Turns</th>
+              <th class="col-ctx">Context</th>
+              <th class="col-num col-cost">Cost</th>
+              <th class="col-num col-next">Next</th>
+              <th class="col-num col-age">Age</th>
             </tr>
           </thead>
           <tbody>
@@ -288,6 +371,14 @@
                         </span>
                       {/if}
                       <span class="conv-title truncate">{conv.title}</span>
+                      {#if conv.priority !== 'normal'}
+                        <span
+                          class={['priority-pill', `prio-${conv.priority}`, 'inline-prio']}
+                          title="Priority: {conv.priority}"
+                        >
+                          {conv.priority}
+                        </span>
+                      {/if}
                       {#if conv.digest_state === 'fresh'}
                         <span class="digest-mark fresh" title="Fresh AI digest">
                           <Icons name="spark" size={11} />
@@ -318,19 +409,21 @@
                     </div>
                   </button>
                 </td>
-                {#if !compact}
                 <td class="col-status">
                   <span class="status-pill status-{conv.status}">
                     <span class="status-dot"></span>
                     {conv.status}
                   </span>
                 </td>
+                <td class="col-priority">
+                  <span class="priority-pill prio-{conv.priority}">{conv.priority}</span>
+                </td>
                 <td class="col-project">
                   <span class="project-text truncate" title={conv.workspace_display || conv.project_name}>
                     {conv.project_name}
                   </span>
                 </td>
-                <td class="col-num tabular muted">
+                <td class="col-num col-turns tabular muted">
                   {#if conv.step_count}
                     {conv.user_turns}<span class="sep">/</span>{conv.step_count}
                   {:else}
@@ -366,18 +459,17 @@
                     <span class="muted">—</span>
                   {/if}
                 </td>
-                <td class={['col-num tabular', !conv.est_cost_usd && 'muted']}>
+                <td class={['col-num col-cost tabular', !conv.est_cost_usd && 'muted']}>
                   {fmtUsd(conv.est_cost_usd)}
                 </td>
-                <td class="col-num tabular">
+                <td class="col-num col-next tabular">
                   {#if conv.open_next_count > 0}
                     <span class="next-pill">{conv.open_next_count}</span>
                   {:else}
                     <span class="muted">—</span>
                   {/if}
                 </td>
-                <td class="col-num tabular muted">{conv.age}</td>
-                {/if}
+                <td class="col-num col-age tabular muted">{conv.age}</td>
               </tr>
             {/each}
           </tbody>
@@ -394,6 +486,8 @@
     min-width: 0;
     height: 100%;
     overflow: hidden;
+    container-type: inline-size;
+    container-name: sessions;
   }
 
   .toolbar {
@@ -478,16 +572,16 @@
     text-align: right;
   }
 
-  .col-title { width: 42%; min-width: 240px; }
-  .conv-table.compact .col-title { width: 100%; min-width: 0; }
+  .col-title { width: auto; min-width: 0; }
   .col-status { width: 104px; }
+  .col-priority { width: 74px; }
   .col-project { width: 132px; }
   .col-num { width: 64px; text-align: right; }
+  .col-next { width: 56px; }
   .col-ctx { width: 92px; }
 
-  .sessions-shell.is-compact .toolbar {
-    padding: 6px 10px;
-    gap: 6px;
+  .inline-prio {
+    display: none;
   }
 
   .conv-row {
@@ -701,14 +795,28 @@
     color: var(--text-muted);
   }
 
-  @media (max-width: 960px) {
+  @container sessions (max-width: 859px) {
     .col-project,
-    .col-ctx {
+    .col-ctx,
+    .col-turns {
       display: none;
     }
-    .col-title {
-      width: auto;
-      min-width: 180px;
+  }
+
+  @container sessions (max-width: 559px) {
+    .toolbar {
+      padding: 6px 10px;
+      gap: 6px;
+    }
+    .col-status,
+    .col-priority,
+    .col-cost,
+    .col-next,
+    .col-age {
+      display: none;
+    }
+    .inline-prio {
+      display: inline-flex;
     }
   }
 </style>

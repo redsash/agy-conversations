@@ -513,6 +513,41 @@ class TestAgyConversations(unittest.TestCase):
             code, sres = http_json(f"{base}/api/search?q=API%20note")
             self.assertEqual(code, 200)
             self.assertEqual(sres["results"][0]["conversation"]["id"], self.id_a)
+
+            # Graph layout persistence
+            code, ov0 = http_json(f"{base}/api/overview")
+            self.assertEqual(code, 200)
+            self.assertEqual(ov0["graph_layout"], {})
+
+            code, lay1 = http_json(
+                f"{base}/api/graph/layout",
+                method="PATCH",
+                body={"positions": {self.id_a: {"x": 120, "y": 48}, self.id_b: {"x": 380, "y": 90}}},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(lay1["graph_layout"][self.id_a], {"x": 120.0, "y": 48.0})
+            self.assertEqual(lay1["graph_layout"][self.id_b], {"x": 380.0, "y": 90.0})
+
+            code, ov1 = http_json(f"{base}/api/overview")
+            self.assertEqual(code, 200)
+            self.assertEqual(ov1["graph_layout"], lay1["graph_layout"])
+
+            code, lay2 = http_json(
+                f"{base}/api/graph/layout",
+                method="PATCH",
+                body={"positions": {self.id_a: None}},
+            )
+            self.assertEqual(code, 200)
+            self.assertNotIn(self.id_a, lay2["graph_layout"])
+            self.assertIn(self.id_b, lay2["graph_layout"])
+
+            code, lay3 = http_json(
+                f"{base}/api/graph/layout",
+                method="PATCH",
+                body={"positions": {}, "replace": True},
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(lay3["graph_layout"], {})
         finally:
             proc.terminate()
             try:

@@ -1,23 +1,45 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import Icons from './Icons.svelte';
   import { fmtUsd } from './format';
-  import type { ConversationSummary, EdgeKind, GraphEdge } from './types';
+  import {
+    NODE_H,
+    NODE_W,
+    computeBounds,
+    computeClusterBoxes,
+    computeGraphLayout,
+    routeEdges,
+    type ClusterBox
+  } from './graphLayout';
+  import type { ConversationSummary, EdgeKind, GraphEdge, NodePoint } from './types';
 
   interface Props {
     conversations: ConversationSummary[];
     edges: GraphEdge[];
     projects: string[];
+    savedPositions: Record<string, NodePoint>;
     selectedId: string | null;
     onSelect: (id: string) => void;
     onCreateLink: (from: string, to: string, kind: EdgeKind, label: string) => Promise<void>;
+    onSavePositions: (
+      positions: Record<string, NodePoint | null>,
+      replace?: boolean
+    ) => Promise<void>;
   }
 
-  let { conversations, edges, projects, selectedId, onSelect, onCreateLink }: Props = $props();
+  let {
+    conversations,
+    edges,
+    projects,
+    savedPositions,
+    selectedId,
+    onSelect,
+    onCreateLink,
+    onSavePositions
+  }: Props = $props();
 
-  const NODE_W = 216;
-  const NODE_H = 66;
-  const COL_GAP = 86;
-  const ROW_GAP = 26;
+  const VIEW_STORAGE_KEY = 'agy-conv-graph-view-v1';
+  const DRAG_THRESHOLD_PX = 5;
 
   let projectFilter = $state('');
   let connectedOnly = $state(false);
@@ -29,9 +51,105 @@
   let viewY = $state(24);
   let zoom = $state(1);
 
-  let customPositions = $state<Record<string, { x: number; y: number }>>({});
-  let draggingNode = $state<{ id: string; startX: number; startY: number; origX: number; origY: number } | null>(null);
-  let panning = $state<{ startX: number; startY: number; origX: number; origY: number } | null>(null);
+  let viewportEl = $state<HTMLDivElement | null>(null);
+  let hoveredNodeId = $state<string | null>(null);
+
+  let draggingNode = $state<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    curX: number;
+    curY: number;
+    hasMoved: boolean;
+  } | null>(null);
+
+  let draggingCluster = $state<{
+    id: string;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origPositions: Record<string, NodePoint>;
+    dx: number;
+    dy: number;
+    hasMoved: boolean;
+  } | null>(null);
+
+  let panning = $state<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  // Non-reactive click suppression after a real drag gesture
+  let suppressedClickId: string | null = null;
+  let suppressClickUntil = 0;
+  let wheelSaveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function loadViewPrefs(): boolean {
+    try {
+      const raw = localStorage.getItem(VIEW_STORAGE_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Partial<{
+        viewX: number;
+        viewY: number;
+        zoom: number;
+        projectFilter: string;
+        connectedOnly: boolean;
+      }>;
+      if (typeof parsed.projectFilter === 'string') projectFilter = parsed.projectFilter;
+      if (typeof parsed.connectedOnly === 'boolean') connectedOnly = parsed.connectedOnly;
+      if (
+        typeof parsed.viewX === 'number' &&
+        Number.isFinite(parsed.viewX) &&
+        typeof parsed.viewY === 'number' &&
+        Number.isFinite(parsed.viewY) &&
+        typeof parsed.zoom === 'number' &&
+        Number.isFinite(parsed.zoom)
+      ) {
+        viewX = parsed.viewX;
+        viewY = parsed.viewY;
+        zoom = Math.min(2.2, Math.max(0.25, parsed.zoom));
+        return true;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return false;
+  }
+
+  function saveViewPrefs() {
+    try {
+      localStorage.setItem(
+        VIEW_STORAGE_KEY,
+        JSON.stringify({
+          viewX: Math.round(viewX * 10) / 10,
+          viewY: Math.round(viewY * 10) / 10,
+          zoom: Math.round(zoom * 1000) / 1000,
+          projectFilter,
+          connectedOnly
+        })
+      );
+    } catch {
+      // ignore storage errors
+    }
+  }
+
+  onMount(() => {
+    const hasSavedViewport = loadViewPrefs();
+    if (!hasSavedViewport) {
+      requestAnimationFrame(() => {
+        fitView();
+      });
+    }
+    return () => {
+      if (wheelSaveTimer) clearTimeout(wheelSaveTimer);
+    };
+  });
 
   let visibleNodes = $derived.by(() => {
     const linkedIds = new Set<string>();
@@ -54,105 +172,59 @@
     edges.filter((e) => visibleIdSet.has(e.from) && visibleIdSet.has(e.to))
   );
 
-  // Deterministic layered DAG layout
-  let layoutPositions = $derived.by(() => {
-    const pos: Record<string, { x: number; y: number }> = {};
-    const indeg = new Map<string, number>();
-    const out = new Map<string, string[]>();
-    for (const n of visibleNodes) {
-      indeg.set(n.id, 0);
-      out.set(n.id, []);
-    }
-    for (const e of visibleEdges) {
-      indeg.set(e.to, (indeg.get(e.to) ?? 0) + 1);
-      out.get(e.from)?.push(e.to);
-    }
+  let layout = $derived(computeGraphLayout(visibleNodes, visibleEdges));
 
-    const layer = new Map<string, number>();
-    const queue: string[] = [];
-    for (const n of visibleNodes) {
-      if ((indeg.get(n.id) ?? 0) === 0) {
-        layer.set(n.id, 0);
-        queue.push(n.id);
+  let effectivePositions = $derived.by(() => {
+    const pos: Record<string, NodePoint> = { ...layout.positions };
+    for (const [id, pt] of Object.entries(savedPositions)) {
+      if (visibleIdSet.has(id)) {
+        pos[id] = pt;
       }
     }
-    let qi = 0;
-    while (qi < queue.length) {
-      const cur = queue[qi++];
-      const curL = layer.get(cur) ?? 0;
-      for (const nxt of out.get(cur) ?? []) {
-        const nextL = Math.max(layer.get(nxt) ?? 0, curL + 1);
-        if (nextL <= visibleNodes.length) layer.set(nxt, nextL);
-        const rem = (indeg.get(nxt) ?? 1) - 1;
-        indeg.set(nxt, rem);
-        if (rem === 0) queue.push(nxt);
-      }
-    }
-
-    // Separate connected vs isolated so isolated cards form a tidy grid below
-    const connected = visibleNodes.filter(
-      (n) => visibleEdges.some((e) => e.from === n.id || e.to === n.id)
-    );
-    const isolated = visibleNodes.filter(
-      (n) => !visibleEdges.some((e) => e.from === n.id || e.to === n.id)
-    );
-
-    const cols = new Map<number, ConversationSummary[]>();
-    for (const n of connected) {
-      const l = layer.get(n.id) ?? 0;
-      const list = cols.get(l);
-      if (list) list.push(n);
-      else cols.set(l, [n]);
-    }
-
-    let maxY = 0;
-    for (const [colIdx, nodesInCol] of [...cols.entries()].sort((a, b) => a[0] - b[0])) {
-      nodesInCol.sort((a, b) => b.last_modified_ts - a.last_modified_ts);
-      nodesInCol.forEach((n, rowIdx) => {
-        const y = rowIdx * (NODE_H + ROW_GAP);
-        pos[n.id] = { x: colIdx * (NODE_W + COL_GAP), y };
-        if (y + NODE_H > maxY) maxY = y + NODE_H;
-      });
-    }
-
-    const isoStartY = connected.length > 0 ? maxY + 64 : 0;
-    const perRow = 4;
-    isolated
-      .sort((a, b) => b.last_modified_ts - a.last_modified_ts)
-      .forEach((n, i) => {
-        const col = i % perRow;
-        const row = Math.floor(i / perRow);
-        pos[n.id] = {
-          x: col * (NODE_W + 28),
-          y: isoStartY + row * (NODE_H + 22)
+    if (draggingCluster?.hasMoved) {
+      for (const [nid, pt] of Object.entries(draggingCluster.origPositions)) {
+        pos[nid] = {
+          x: pt.x + draggingCluster.dx,
+          y: pt.y + draggingCluster.dy
         };
-      });
-
+      }
+    }
+    if (draggingNode?.hasMoved) {
+      pos[draggingNode.id] = { x: draggingNode.curX, y: draggingNode.curY };
+    }
     return pos;
   });
 
-  function nodePos(id: string): { x: number; y: number } {
-    return customPositions[id] ?? layoutPositions[id] ?? { x: 0, y: 0 };
-  }
+  let totalMovedCount = $derived(Object.keys(savedPositions).length);
 
-  function edgePath(e: GraphEdge): string {
-    const a = nodePos(e.from);
-    const b = nodePos(e.to);
-    const x1 = a.x + NODE_W;
-    const y1 = a.y + NODE_H / 2;
-    const x2 = b.x;
-    const y2 = b.y + NODE_H / 2;
-    const dx = Math.max(48, Math.abs(x2 - x1) * 0.5);
-    return `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`;
-  }
+  let clusterBoxes = $derived(computeClusterBoxes(layout.clusters, effectivePositions));
 
-  function edgeMid(e: GraphEdge): { x: number; y: number } {
-    const a = nodePos(e.from);
-    const b = nodePos(e.to);
-    return {
-      x: (a.x + NODE_W + b.x) / 2,
-      y: (a.y + b.y + NODE_H) / 2 - 6
-    };
+  let routedEdges = $derived(routeEdges(visibleEdges, effectivePositions, layout));
+
+  let routedById = $derived(new Map(routedEdges.map((r) => [r.id, r])));
+
+  // Hover/selection neighborhood focus (only when focused node has >= 1 visible edge)
+  let focusNodeId = $derived(connectMode ? null : hoveredNodeId ?? selectedId);
+  let focusNeighbors = $derived.by(() => {
+    if (!focusNodeId) return null;
+    const nbs = new Set<string>();
+    let hasEdge = false;
+    for (const e of visibleEdges) {
+      if (e.from === focusNodeId) {
+        hasEdge = true;
+        nbs.add(e.to);
+      } else if (e.to === focusNodeId) {
+        hasEdge = true;
+        nbs.add(e.from);
+      }
+    }
+    if (!hasEdge) return null;
+    nbs.add(focusNodeId);
+    return nbs;
+  });
+
+  function nodePos(id: string): NodePoint {
+    return effectivePositions[id] ?? { x: 0, y: 0 };
   }
 
   function edgeColor(kind: EdgeKind): string {
@@ -167,15 +239,48 @@
   }
 
   function fitView() {
-    customPositions = {};
-    viewX = 32;
-    viewY = 32;
-    zoom = 1;
+    if (!viewportEl || visibleNodes.length === 0) {
+      viewX = 32;
+      viewY = 32;
+      zoom = 1;
+      saveViewPrefs();
+      return;
+    }
+    const b = computeBounds(
+      visibleNodes.map((n) => n.id),
+      effectivePositions
+    );
+    if (!b) return;
+    const pad = 36;
+    const vw = Math.max(200, viewportEl.clientWidth);
+    const vh = Math.max(200, viewportEl.clientHeight);
+    const nextZoom = Math.min(
+      1.1,
+      Math.max(0.35, Math.min((vw - pad * 2) / Math.max(1, b.width), (vh - pad * 2) / Math.max(1, b.height)))
+    );
+    zoom = Number(nextZoom.toFixed(2));
+    viewX = Math.round((vw - b.width * zoom) / 2 - b.minX * zoom);
+    viewY = Math.round((vh - b.height * zoom) / 2 - b.minY * zoom);
+    saveViewPrefs();
+  }
+
+  async function resetLayout() {
+    await onSavePositions({}, true);
+    requestAnimationFrame(() => {
+      fitView();
+    });
   }
 
   function handleCanvasDown(event: PointerEvent) {
-    if ((event.target as Element)?.closest('.graph-node')) return;
+    if (event.button !== 0) return;
+    if ((event.target as Element)?.closest('.graph-node, .cluster-group')) return;
+    try {
+      (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
+    } catch {
+      // ignore synthetic pointer capture errors
+    }
     panning = {
+      pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       origX: viewX,
@@ -183,45 +288,152 @@
     };
   }
 
-  function handleNodeDown(event: PointerEvent, id: string) {
+  function handleClusterDown(event: PointerEvent, cluster: ClusterBox) {
+    if (event.button !== 0 || connectMode) return;
     event.stopPropagation();
+    try {
+      (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
+    } catch {
+      // ignore synthetic pointer capture errors
+    }
+    const origPositions: Record<string, NodePoint> = {};
+    for (const nid of cluster.nodeIds) {
+      origPositions[nid] = nodePos(nid);
+    }
+    draggingCluster = {
+      id: cluster.id,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      origPositions,
+      dx: 0,
+      dy: 0,
+      hasMoved: false
+    };
+  }
+
+  function handleNodeDown(event: PointerEvent, id: string) {
+    if (event.button !== 0) return;
+    event.stopPropagation();
+    suppressedClickId = null;
+    suppressClickUntil = 0;
     if (connectMode) return;
+    try {
+      (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
+    } catch {
+      // ignore synthetic pointer capture errors
+    }
     const p = nodePos(id);
     draggingNode = {
       id,
+      pointerId: event.pointerId,
       startX: event.clientX,
       startY: event.clientY,
       origX: p.x,
-      origY: p.y
+      origY: p.y,
+      curX: p.x,
+      curY: p.y,
+      hasMoved: false
     };
   }
 
   function handlePointerMove(event: PointerEvent) {
-    if (draggingNode) {
-      const dx = (event.clientX - draggingNode.startX) / zoom;
-      const dy = (event.clientY - draggingNode.startY) / zoom;
-      customPositions[draggingNode.id] = {
-        x: Math.round(draggingNode.origX + dx),
-        y: Math.round(draggingNode.origY + dy)
+    if (draggingNode && event.pointerId === draggingNode.pointerId) {
+      const rawDx = event.clientX - draggingNode.startX;
+      const rawDy = event.clientY - draggingNode.startY;
+      const dist = Math.hypot(rawDx, rawDy);
+      if (!draggingNode.hasMoved && dist < DRAG_THRESHOLD_PX) {
+        return;
+      }
+      const dx = rawDx / zoom;
+      const dy = rawDy / zoom;
+      draggingNode = {
+        ...draggingNode,
+        hasMoved: true,
+        curX: Math.round(draggingNode.origX + dx),
+        curY: Math.round(draggingNode.origY + dy)
       };
-    } else if (panning) {
+    } else if (draggingCluster && event.pointerId === draggingCluster.pointerId) {
+      const rawDx = event.clientX - draggingCluster.startX;
+      const rawDy = event.clientY - draggingCluster.startY;
+      const dist = Math.hypot(rawDx, rawDy);
+      if (!draggingCluster.hasMoved && dist < DRAG_THRESHOLD_PX) {
+        return;
+      }
+      draggingCluster = {
+        ...draggingCluster,
+        hasMoved: true,
+        dx: Math.round(rawDx / zoom),
+        dy: Math.round(rawDy / zoom)
+      };
+    } else if (panning && event.pointerId === panning.pointerId) {
       viewX = panning.origX + (event.clientX - panning.startX);
       viewY = panning.origY + (event.clientY - panning.startY);
     }
   }
 
-  function handlePointerUp() {
-    draggingNode = null;
-    panning = null;
+  function handlePointerUp(event: PointerEvent) {
+    if (draggingNode && event.pointerId === draggingNode.pointerId) {
+      const finished = draggingNode;
+      draggingNode = null;
+      if (finished.hasMoved) {
+        suppressedClickId = finished.id;
+        suppressClickUntil = performance.now() + 250;
+        void onSavePositions({ [finished.id]: { x: finished.curX, y: finished.curY } });
+      }
+    }
+    if (draggingCluster && event.pointerId === draggingCluster.pointerId) {
+      const finished = draggingCluster;
+      draggingCluster = null;
+      if (finished.hasMoved) {
+        const patch: Record<string, NodePoint> = {};
+        for (const [nid, pt] of Object.entries(finished.origPositions)) {
+          patch[nid] = {
+            x: pt.x + finished.dx,
+            y: pt.y + finished.dy
+          };
+        }
+        void onSavePositions(patch);
+      }
+    }
+    if (panning && event.pointerId === panning.pointerId) {
+      panning = null;
+      saveViewPrefs();
+    }
   }
 
   function handleWheel(event: WheelEvent) {
     event.preventDefault();
     const factor = event.deltaY < 0 ? 1.08 : 0.92;
-    zoom = Math.min(2, Math.max(0.45, Number((zoom * factor).toFixed(2))));
+    const nextZoom = Math.min(2.2, Math.max(0.25, Number((zoom * factor).toFixed(3))));
+    if (nextZoom === zoom) return;
+
+    if (viewportEl) {
+      const rect = viewportEl.getBoundingClientRect();
+      const px = event.clientX - rect.left;
+      const py = event.clientY - rect.top;
+      const worldX = (px - viewX) / zoom;
+      const worldY = (py - viewY) / zoom;
+      viewX = Math.round(px - worldX * nextZoom);
+      viewY = Math.round(py - worldY * nextZoom);
+    }
+    zoom = nextZoom;
+
+    if (wheelSaveTimer) clearTimeout(wheelSaveTimer);
+    wheelSaveTimer = setTimeout(() => {
+      saveViewPrefs();
+    }, 200);
   }
 
   async function handleNodeClick(id: string) {
+    if (suppressedClickId === id && performance.now() < suppressClickUntil) {
+      suppressedClickId = null;
+      suppressClickUntil = 0;
+      return;
+    }
+    suppressedClickId = null;
+    suppressClickUntil = 0;
+
     if (connectMode) {
       if (!connectSource) {
         connectSource = id;
@@ -244,9 +456,14 @@
   <div class="graph-toolbar">
     <div class="tb-left">
       <label class="sr-only" for="graph-project">Filter project</label>
-      <select id="graph-project" class="select" bind:value={projectFilter}>
+      <select
+        id="graph-project"
+        class="select"
+        bind:value={projectFilter}
+        onchange={() => saveViewPrefs()}
+      >
         <option value="">All projects</option>
-        {#each projects as p}
+        {#each projects as p (p)}
           <option value={p}>{p}</option>
         {/each}
       </select>
@@ -254,7 +471,10 @@
       <button
         type="button"
         class={['chip', connectedOnly && 'active']}
-        onclick={() => (connectedOnly = !connectedOnly)}
+        onclick={() => {
+          connectedOnly = !connectedOnly;
+          saveViewPrefs();
+        }}
       >
         Connected only
       </button>
@@ -285,15 +505,26 @@
 
     <div class="tb-right">
       <span class="muted tabular">{visibleNodes.length} nodes · {visibleEdges.length} links · {Math.round(zoom * 100)}%</span>
-      <button type="button" class="btn btn-sm" onclick={fitView}>
+      {#if totalMovedCount > 0}
+        <button
+          type="button"
+          class="btn btn-sm"
+          title="Clear manually positioned cards and restore auto-layout"
+          onclick={resetLayout}
+        >
+          Reset layout ({totalMovedCount})
+        </button>
+      {/if}
+      <button type="button" class="btn btn-sm" title="Fit graph in view" onclick={fitView}>
         <Icons name="fit" size={12} />
-        Reset view
+        Fit view
       </button>
     </div>
   </div>
 
   <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
   <div
+    bind:this={viewportEl}
     class="graph-viewport"
     role="application"
     aria-label="Interactive conversation network canvas"
@@ -319,40 +550,117 @@
       </defs>
 
       <g transform="translate({viewX}, {viewY}) scale({zoom})">
-        {#each visibleEdges as edge (edge.id)}
-          {const mid = $derived(edgeMid(edge))}
-          <g>
-            <path
-              d={edgePath(edge)}
-              fill="none"
-              stroke={edgeColor(edge.kind)}
-              stroke-width="1.6"
-              stroke-opacity="0.8"
-              stroke-dasharray={edge.source === 'eng-log' ? '5 3' : edge.kind === 'relates' ? '4 4' : undefined}
-              marker-end="url(#arrow-end)"
+        <!-- Subtle cluster frames for linked components -->
+        {#each clusterBoxes as cluster (cluster.id)}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <g
+            class={[
+              'cluster-group',
+              draggingCluster?.id === cluster.id && draggingCluster.hasMoved && 'dragging'
+            ]}
+            onpointerdown={(e) => handleClusterDown(e, cluster)}
+          >
+            <title>Drag frame to move cluster</title>
+            <rect
+              x={cluster.x}
+              y={cluster.y}
+              width={cluster.width}
+              height={cluster.height}
+              rx="12"
+              class="cluster-box"
             />
-            <text
-              x={mid.x}
-              y={mid.y}
-              text-anchor="middle"
-              class="edge-label"
-            >
-              {edge.label || edge.kind}
+            <text x={cluster.x + 12} y={cluster.y + 13} class="cluster-label">
+              {cluster.label}
             </text>
           </g>
         {/each}
 
+        <!-- Unlinked section divider and project labels -->
+        {#if !connectedOnly && layout.unlinkedHeaderY !== null}
+          <g class="unlinked-section">
+            {#if clusterBoxes.length > 0}
+              <line
+                x1="0"
+                y1={layout.unlinkedHeaderY - 12}
+                x2="940"
+                y2={layout.unlinkedHeaderY - 12}
+                class="section-divider"
+              />
+            {/if}
+            <text x="0" y={layout.unlinkedHeaderY + 8} class="section-label">
+              Unlinked sessions
+            </text>
+            {#each layout.unlinkedGroups as group (group.project)}
+              <text x={group.x} y={group.y + 12} class="unlinked-project-label">
+                {group.project} ({group.nodeIds.length})
+              </text>
+            {/each}
+          </g>
+        {/if}
+
+        <!-- Routed edges -->
+        {#each visibleEdges as edge (edge.id)}
+          {const routed = $derived(routedById.get(edge.id))}
+          {#if routed}
+            {const isFocusEdge = $derived(!focusNeighbors || edge.from === focusNodeId || edge.to === focusNodeId)}
+            {const labelW = $derived(Math.max(36, routed.label.length * 6.2 + 12))}
+            <g class={['edge-group', !isFocusEdge && 'dimmed']}>
+              <path
+                d={routed.path}
+                fill="none"
+                stroke={edgeColor(edge.kind)}
+                stroke-width={isFocusEdge && focusNeighbors ? '2' : '1.6'}
+                stroke-opacity={isFocusEdge ? '0.88' : '0.28'}
+                stroke-dasharray={edge.source === 'eng-log' ? '5 3' : edge.kind === 'relates' ? '4 4' : undefined}
+                marker-end="url(#arrow-end)"
+              />
+              <rect
+                x={routed.labelX - labelW / 2}
+                y={routed.labelY - 10}
+                width={labelW}
+                height="14"
+                rx="4"
+                class="edge-label-bg"
+              />
+              <text
+                x={routed.labelX}
+                y={routed.labelY}
+                text-anchor="middle"
+                class="edge-label"
+              >
+                {routed.label}
+              </text>
+            </g>
+          {/if}
+        {/each}
+
+        <!-- Conversation cards -->
         {#each visibleNodes as node (node.id)}
           {const p = $derived(nodePos(node.id))}
           {const isSelected = $derived(node.id === selectedId)}
           {const isSource = $derived(node.id === connectSource)}
+          {const isDragging = $derived(
+            (draggingNode?.id === node.id && draggingNode.hasMoved) ||
+              Boolean(draggingCluster?.hasMoved && draggingCluster.origPositions[node.id])
+          )}
+          {const isDimmed = $derived(Boolean(focusNeighbors && !focusNeighbors.has(node.id)))}
           <g
-            class={['graph-node', isSelected && 'selected', isSource && 'source']}
+            class={[
+              'graph-node',
+              isSelected && 'selected',
+              isSource && 'source',
+              isDragging && 'dragging',
+              isDimmed && 'dimmed'
+            ]}
             transform="translate({p.x}, {p.y})"
             role="button"
             tabindex="0"
             aria-label="{node.title}, {node.status}, {node.project_name}"
             onpointerdown={(e) => handleNodeDown(e, node.id)}
+            onpointerenter={() => (hoveredNodeId = node.id)}
+            onpointerleave={() => {
+              if (hoveredNodeId === node.id) hoveredNodeId = null;
+            }}
             onclick={() => handleNodeClick(node.id)}
             onkeydown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -367,6 +675,16 @@
               rx="8"
               class="node-rect"
             />
+            {#if node.priority === 'high'}
+              <rect
+                x="0"
+                y="8"
+                width="3"
+                height={NODE_H - 16}
+                rx="1.5"
+                fill="var(--prio-high)"
+              />
+            {/if}
             <circle
               cx="14"
               cy="17"
@@ -421,6 +739,7 @@
   .tb-right {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
   }
 
@@ -443,9 +762,83 @@
     display: block;
   }
 
+  .cluster-group {
+    cursor: grab;
+  }
+
+  .cluster-group.dragging {
+    cursor: grabbing;
+  }
+
+  .cluster-box {
+    fill: color-mix(in srgb, var(--surface) 45%, transparent);
+    stroke: var(--border);
+    stroke-width: 1;
+    stroke-dasharray: 4 4;
+    transition: stroke 120ms ease, fill 120ms ease;
+  }
+
+  .cluster-group:hover .cluster-box {
+    fill: color-mix(in srgb, var(--surface) 65%, transparent);
+    stroke: var(--border-strong);
+  }
+
+  .cluster-group.dragging .cluster-box {
+    stroke: var(--accent);
+    stroke-dasharray: none;
+    transition: none;
+  }
+
+  .cluster-label {
+    font-size: 10px;
+    font-weight: 600;
+    fill: var(--text-muted);
+    letter-spacing: 0.02em;
+    pointer-events: none;
+  }
+
+  .section-divider {
+    stroke: var(--border);
+    stroke-width: 1;
+  }
+
+  .section-label {
+    font-size: 11px;
+    font-weight: 600;
+    fill: var(--text-secondary);
+  }
+
+  .unlinked-project-label {
+    font-size: 10.5px;
+    font-weight: 500;
+    fill: var(--text-muted);
+  }
+
+  .edge-group {
+    transition: opacity 140ms ease;
+  }
+
+  .edge-group.dimmed {
+    opacity: 0.35;
+  }
+
+  .edge-label-bg {
+    fill: var(--bg);
+    fill-opacity: 0.88;
+  }
+
   .graph-node {
     cursor: pointer;
     outline: none;
+    transition: opacity 140ms ease;
+  }
+
+  .graph-node.dragging {
+    cursor: grabbing;
+  }
+
+  .graph-node.dimmed {
+    opacity: 0.38;
   }
 
   .node-rect {
@@ -453,6 +846,11 @@
     stroke: var(--border-strong);
     stroke-width: 1;
     transition: stroke 120ms ease, fill 120ms ease;
+  }
+
+  .graph-node.dragging .node-rect {
+    transition: none;
+    stroke: var(--accent);
   }
 
   .graph-node:hover .node-rect {

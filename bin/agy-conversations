@@ -10,6 +10,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import mimetypes
 import os
 import re
@@ -415,12 +416,34 @@ def default_store() -> dict[str, Any]:
         "conversations": {},
         "edges": [],
         "digests": {},
+        "graph_layout": {},
         "settings": {
             "digest_model": "gemini-4-hydrogen-low",
             "include_desktop": True,
             "hide_empty": True,
         },
     }
+
+
+def _sanitize_graph_layout(raw: Any) -> dict[str, dict[str, float]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k or not isinstance(v, dict):
+            continue
+        x = v.get("x")
+        y = v.get("y")
+        if (
+            isinstance(x, (int, float))
+            and not isinstance(x, bool)
+            and math.isfinite(x)
+            and isinstance(y, (int, float))
+            and not isinstance(y, bool)
+            and math.isfinite(y)
+        ):
+            out[k] = {"x": round(float(x), 1), "y": round(float(y), 1)}
+    return out
 
 
 def load_store() -> dict[str, Any]:
@@ -441,6 +464,7 @@ def load_store() -> dict[str, Any]:
         base["edges"] = data["edges"]
     if isinstance(data.get("digests"), dict):
         base["digests"] = data["digests"]
+    base["graph_layout"] = _sanitize_graph_layout(data.get("graph_layout"))
     if isinstance(data.get("settings"), dict):
         base["settings"].update(data["settings"])
     return base
@@ -4085,6 +4109,7 @@ def build_overview_payload() -> dict[str, Any]:
         },
         "conversations": [conv_summary_json(c) for c in convs],
         "edges": edges,
+        "graph_layout": _sanitize_graph_layout(dataset["store"].get("graph_layout")),
         "next_queue": open_next_queue,
         "eng_log_threads": list(eng.get("open_threads") or []),
     }
@@ -4376,6 +4401,29 @@ def make_http_handler(dist_dir: Path) -> type[BaseHTTPRequestHandler]:
                 body = self._read_json()
                 dataset = load_dataset()
                 store = dataset["store"]
+
+                if path == "/api/graph/layout":
+                    positions = body.get("positions")
+                    if not isinstance(positions, dict):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "'positions' must be an object."})
+                        return
+                    replace = bool(body.get("replace"))
+                    next_layout: dict[str, dict[str, float]] = (
+                        {} if replace else _sanitize_graph_layout(store.get("graph_layout"))
+                    )
+                    for k, v in positions.items():
+                        if not isinstance(k, str) or not k:
+                            continue
+                        if v is None:
+                            next_layout.pop(k, None)
+                        else:
+                            cleaned = _sanitize_graph_layout({k: v})
+                            if k in cleaned:
+                                next_layout[k] = cleaned[k]
+                    store["graph_layout"] = next_layout
+                    save_store(store)
+                    self._send_json(HTTPStatus.OK, {"graph_layout": next_layout})
+                    return
 
                 m_item = re.match(r"^/api/conversations/([^/]+)/next/([^/]+)$", path)
                 if m_item:

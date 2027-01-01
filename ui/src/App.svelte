@@ -11,16 +11,33 @@
   import type {
     ConversationDetail,
     EdgeKind,
+    NodePoint,
     OverviewResponse,
     Priority
   } from './lib/types';
 
   type Tab = 'sessions' | 'graph' | 'next';
 
+  const INSPECTOR_WIDTHS_KEY = 'agy-conv-inspector-widths-v1';
+  const DEFAULT_INSPECTOR_PCT: Record<Tab, number> = {
+    sessions: 72,
+    graph: 46,
+    next: 58
+  };
+  const MIN_MAIN_PX = 260;
+  const MIN_INSPECTOR_PX = 360;
+  const SPLITTER_PX = 6;
+
   let tab = $state<Tab>('sessions');
   let theme = $state<'dark' | 'light'>('dark');
   let searchQuery = $state('');
   let searchInputEl = $state<HTMLInputElement | null>(null);
+  let workspaceEl = $state<HTMLElement | null>(null);
+
+  let inspectorWidths = $state<Record<Tab, number>>({ ...DEFAULT_INSPECTOR_PCT });
+  let resizingInspector = $state(false);
+  let resizePointerId: number | null = null;
+  let activeInspectorPct = $derived(inspectorWidths[tab] ?? DEFAULT_INSPECTOR_PCT[tab]);
 
   let overview = $state<OverviewResponse | null>(null);
   let loadingOverview = $state(true);
@@ -240,6 +257,34 @@
     handoffModal = { kind: 'handoff', nextId: itemId, focus: text };
   }
 
+  async function handleSaveGraphLayout(
+    positions: Record<string, NodePoint | null>,
+    replace = false
+  ) {
+    if (!overview) return;
+    const prevLayout = overview.graph_layout;
+    const nextLayout: Record<string, NodePoint> = replace ? {} : { ...prevLayout };
+    for (const [k, v] of Object.entries(positions)) {
+      if (v === null) {
+        delete nextLayout[k];
+      } else {
+        nextLayout[k] = { x: v.x, y: v.y };
+      }
+    }
+    overview = { ...overview, graph_layout: nextLayout };
+    try {
+      const res = await api.updateGraphLayout({ positions, replace });
+      if (overview) {
+        overview = { ...overview, graph_layout: res.graph_layout };
+      }
+    } catch (err) {
+      if (overview) {
+        overview = { ...overview, graph_layout: prevLayout };
+      }
+      notify(err instanceof Error ? err.message : 'Could not save graph layout');
+    }
+  }
+
   function handleGlobalKey(event: KeyboardEvent) {
     const target = event.target as HTMLElement | null;
     const inInput = target?.tagName === 'INPUT' || target?.tagName === 'TEXTAREA' || target?.tagName === 'SELECT';
@@ -266,6 +311,74 @@
     }
   }
 
+  function saveInspectorWidths() {
+    try {
+      localStorage.setItem(INSPECTOR_WIDTHS_KEY, JSON.stringify(inspectorWidths));
+    } catch {
+      // ignore storage restrictions
+    }
+  }
+
+  function setTabInspectorPct(nextPct: number, persist = false) {
+    let minPct = 20;
+    let maxPct = 85;
+    if (workspaceEl) {
+      const w = workspaceEl.clientWidth;
+      if (w > MIN_MAIN_PX + MIN_INSPECTOR_PX + SPLITTER_PX) {
+        minPct = Math.max(20, (MIN_INSPECTOR_PX / w) * 100);
+        maxPct = Math.min(85, ((w - MIN_MAIN_PX - SPLITTER_PX) / w) * 100);
+      }
+    }
+    const clamped = Math.round(Math.min(maxPct, Math.max(minPct, nextPct)) * 10) / 10;
+    inspectorWidths = { ...inspectorWidths, [tab]: clamped };
+    if (persist) saveInspectorWidths();
+  }
+
+  function handleResizerDown(event: PointerEvent) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    try {
+      (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
+    } catch {
+      // ignore synthetic pointer capture errors
+    }
+    resizePointerId = event.pointerId;
+    resizingInspector = true;
+  }
+
+  function handleResizerMove(event: PointerEvent) {
+    if (!resizingInspector || event.pointerId !== resizePointerId || !workspaceEl) return;
+    const rect = workspaceEl.getBoundingClientRect();
+    const rightPx = rect.right - event.clientX;
+    const pct = (rightPx / Math.max(1, rect.width)) * 100;
+    setTabInspectorPct(pct, false);
+  }
+
+  function handleResizerUp(event: PointerEvent) {
+    if (!resizingInspector || event.pointerId !== resizePointerId) return;
+    resizingInspector = false;
+    resizePointerId = null;
+    saveInspectorWidths();
+  }
+
+  function resetTabInspectorWidth() {
+    inspectorWidths = { ...inspectorWidths, [tab]: DEFAULT_INSPECTOR_PCT[tab] };
+    saveInspectorWidths();
+  }
+
+  function handleResizerKey(event: KeyboardEvent) {
+    if (event.key === 'ArrowLeft') {
+      event.preventDefault();
+      setTabInspectorPct(activeInspectorPct + 3, true);
+    } else if (event.key === 'ArrowRight') {
+      event.preventDefault();
+      setTabInspectorPct(activeInspectorPct - 3, true);
+    } else if (event.key === 'Enter' || event.key === '0') {
+      event.preventDefault();
+      resetTabInspectorWidth();
+    }
+  }
+
   onMount(async () => {
     try {
       const saved = localStorage.getItem('agy-conv-theme');
@@ -278,6 +391,23 @@
       }
     } catch {
       applyTheme('dark');
+    }
+
+    try {
+      const rawWidths = localStorage.getItem(INSPECTOR_WIDTHS_KEY);
+      if (rawWidths) {
+        const parsed = JSON.parse(rawWidths) as Partial<Record<Tab, unknown>>;
+        const next = { ...DEFAULT_INSPECTOR_PCT };
+        for (const k of ['sessions', 'graph', 'next'] as const) {
+          const val = parsed[k];
+          if (typeof val === 'number' && Number.isFinite(val) && val >= 20 && val <= 85) {
+            next[k] = val;
+          }
+        }
+        inspectorWidths = next;
+      }
+    } catch {
+      // ignore storage restrictions
     }
 
     const params = new URLSearchParams(location.search);
@@ -406,7 +536,12 @@
     </div>
   </header>
 
-  <main id="main-content" class={['workspace', Boolean(selectedId) && 'with-inspector']}>
+  <main
+    id="main-content"
+    bind:this={workspaceEl}
+    class={['workspace', Boolean(selectedId) && 'with-inspector', resizingInspector && 'is-resizing']}
+    style={selectedId ? `--inspector-w: ${activeInspectorPct}%` : undefined}
+  >
     {#if loadingOverview && !overview}
       <div class="state-banner">Loading conversations…</div>
     {:else if loadError}
@@ -423,7 +558,6 @@
             {selectedId}
             {searchQuery}
             engLogAvailable={overview.stats.eng_log_available}
-            compact={Boolean(selectedId)}
             onSelect={selectConversation}
           />
         {:else if tab === 'graph'}
@@ -431,9 +565,11 @@
             conversations={overview.conversations}
             edges={overview.edges}
             projects={overview.projects}
+            savedPositions={overview.graph_layout}
             {selectedId}
             onSelect={selectConversation}
             onCreateLink={handleCreateLink}
+            onSavePositions={handleSaveGraphLayout}
           />
         {:else}
           <NextQueueView
@@ -451,6 +587,24 @@
       </div>
 
       {#if selectedId}
+        <button
+          type="button"
+          class="pane-resizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize details panel"
+          aria-valuenow={Math.round(activeInspectorPct)}
+          aria-valuemin={20}
+          aria-valuemax={85}
+          title="Drag to resize details panel (double-click to reset)"
+          onpointerdown={handleResizerDown}
+          onpointermove={handleResizerMove}
+          onpointerup={handleResizerUp}
+          onpointercancel={handleResizerUp}
+          ondblclick={resetTabInspectorWidth}
+          onkeydown={handleResizerKey}
+        ></button>
+
         <div class="inspector-pane">
           <InspectorDrawer
             {detail}
@@ -644,7 +798,37 @@
   }
 
   .workspace.with-inspector {
-    grid-template-columns: minmax(240px, 1fr) minmax(0, 3fr);
+    grid-template-columns: minmax(260px, 1fr) 6px clamp(360px, var(--inspector-w, 72%), calc(100% - 266px));
+  }
+
+  .workspace.is-resizing {
+    cursor: col-resize;
+    user-select: none;
+  }
+
+  .pane-resizer {
+    position: relative;
+    padding: 0;
+    border: 0;
+    cursor: col-resize;
+    background: transparent;
+    touch-action: none;
+    outline: none;
+  }
+
+  .pane-resizer::after {
+    content: '';
+    position: absolute;
+    inset: 0 2px;
+    background: var(--border);
+    transition: background-color 120ms ease, inset 120ms ease;
+  }
+
+  .pane-resizer:hover::after,
+  .pane-resizer:focus-visible::after,
+  .workspace.is-resizing .pane-resizer::after {
+    inset: 0 1px;
+    background: var(--accent);
   }
 
   .main-pane,
@@ -689,6 +873,9 @@
     }
     .workspace.with-inspector {
       grid-template-columns: 1fr;
+    }
+    .pane-resizer {
+      display: none;
     }
     .inspector-pane {
       position: fixed;

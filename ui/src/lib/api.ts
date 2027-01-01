@@ -4,6 +4,7 @@ import type {
   EdgeKind,
   GraphEdge,
   HandoffResponse,
+  NodePoint,
   OverviewResponse,
   Priority,
   SearchResult
@@ -175,6 +176,16 @@ export const api = {
   deleteLink(body: { id?: string; from?: string; to?: string; kind?: string }): Promise<{ removed: number }> {
     return request('/api/links', {
       method: 'DELETE',
+      body: JSON.stringify(body)
+    });
+  },
+
+  updateGraphLayout(body: {
+    positions: Record<string, NodePoint | null>;
+    replace?: boolean;
+  }): Promise<{ graph_layout: Record<string, NodePoint> }> {
+    return request('/api/graph/layout', {
+      method: 'PATCH',
       body: JSON.stringify(body)
     });
   }

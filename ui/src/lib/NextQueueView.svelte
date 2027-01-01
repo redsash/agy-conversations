@@ -66,7 +66,7 @@
       <label class="sr-only" for="queue-proj-filter">Filter by project</label>
       <select id="queue-proj-filter" class="select" bind:value={projectFilter}>
         <option value="">All projects</option>
-        {#each projects as p}
+        {#each projects as p (p)}
           <option value={p}>{p}</option>
         {/each}
       </select>
@@ -268,6 +268,8 @@
     height: 100%;
     min-width: 0;
     overflow: hidden;
+    container-type: inline-size;
+    container-name: queue;
   }
 
   .queue-toolbar {
@@ -286,6 +288,7 @@
   .toolbar-right {
     display: flex;
     align-items: center;
+    flex-wrap: wrap;
     gap: 8px;
   }
 
@@ -462,5 +465,25 @@
     margin: 0;
     font-size: 12px;
     color: var(--text-muted);
+  }
+
+  @container queue (max-width: 460px) {
+    .queue-toolbar {
+      padding: 8px 12px;
+      gap: 8px;
+    }
+    .queue-body {
+      padding: 12px;
+      gap: 12px;
+    }
+    .queue-item {
+      flex-wrap: wrap;
+      padding: 10px 12px;
+      gap: 8px;
+    }
+    .item-actions {
+      width: 100%;
+      padding-left: 24px;
+    }
   }
 </style>
