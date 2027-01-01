@@ -1,6 +1,6 @@
 # How `agy-conversations` Was Built
 
-> **TL;DR:** **~45–60 minutes of active time** across 4 short bursts over 12 calendar days (Dec 18–31, 2026) produced the initial standalone release (**10,258 lines**), and a follow-up Dec 31 polish pass brought the codebase to **11,210 lines of tested code** — a zero-dependency Python 3 CLI + localhost REST server, a Svelte 5 + TypeScript SPA, hermetic unit/integration tests, and GitHub Actions CI.
+> **TL;DR:** **~45–60 minutes of active time** across 4 short bursts over 12 calendar days (Dec 18–31, 2026) produced the initial standalone release (**10,258 lines**), and follow-up Dec 31 polish passes brought the codebase to **13,859 lines of tested code** — a zero-dependency Python 3 CLI + localhost REST server, a Svelte 5 + TypeScript SPA, hermetic unit/integration tests, and GitHub Actions CI.
 >
 > Out of the original 20-minute burst, **10 minutes went into answering 4 architecture questions**. The working ~8,600-line v1 was built immediately afterward in **~8–9 minutes**.
 
@@ -79,14 +79,15 @@ The agent asked one quick question about splitting the new tool into its own com
 | **3. Svelte 5 dep bump & deprecation fixes** (`1ceb6c5`, `cd47d04`) | Dec 31 | **~8 min** | — | Upgraded `svelte`/`svelte-check`, migrated `class:` and `@const` deprecations across 6 components |
 | **4. Standalone repo extraction** (`6f05059`, `86b5c25`) | Dec 31 | **~4 min** | 1 prompt (+ 3 Q&A choices) / 62 tools | Extracted to public `redsash/agy-conversations`, added `Makefile`, `README.md`, GitHub Actions CI, PII audit, symlink migration |
 | **5. Transcript Markdown, 25/75 UI layout & auto-build** (`dca5d25`, `fb3e0f8`) | Dec 31 | — | 2 commits | Full UUIDs in `list` output (wide/narrow/`--compact`); +207 lines CLI/API (`CACHE_VERSION = 3` multiline summary cache, on-demand `load_full_turns()`, SHA-256 `ui/dist/.build-hash` auto-rebuild, `--no-build`, removed `serve` alias); +577 lines UI (`markdown.ts` 292-line renderer, 25/75 split + compact list, default project grouping + grouped `j`/`k` nav, persistent `Truncate` toggle); +168 lines tests |
+| **6. `eng_log` discovery, layered graph & UI polish** (`36f84d2`, `1f1538d`) | Dec 31 | — | 2 commits | Expanded `engineering-log` script discovery across `agy` skill/plugin install paths (+437 lines CLI, +193 lines tests); upgraded Graph view to a deterministic Sugiyama-style layered layout (`graphLayout.ts` 1,006 lines + `graphLayout.test.ts` 183 lines) with cluster frames, persisted node/cluster drag coordinates (`PATCH /api/graph/layout`), priority filter/sort/group controls, and a draggable split inspector |
 
 ### Current Codebase Footprint
 
-Excluding `pnpm-lock.yaml` and repo config/docs: **11,210 lines**
+Excluding `pnpm-lock.yaml` and repo config/docs: **13,859 lines**
 
-- `bin/agy-conversations` — **4,433 lines** (zero-dependency Python 3 CLI + local HTTP API server)
-- `ui/src/` — **5,836 lines** (Svelte 5 + TypeScript + CSS workbench, including the 292-line zero-dependency Markdown renderer)
-- `tests/test_agy_conversations.py` — **941 lines** (hermetic CLI + live HTTP API integration tests)
+- `bin/agy-conversations` — **4,898 lines** (zero-dependency Python 3 CLI + local HTTP API server)
+- `ui/src/` — **7,792 lines** (Svelte 5 + TypeScript + CSS workbench, including the 292-line zero-dependency Markdown renderer and 1,006-line layered graph layout engine)
+- `tests/test_agy_conversations.py` — **1,169 lines** (hermetic CLI + live HTTP API integration tests)
 
 ### Model & Token Profile
 

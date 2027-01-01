@@ -9,7 +9,7 @@ Conversation manager, relationship graph, handoff engine, and local Svelte 5 wor
 - **Zero-dependency Python CLI** (`bin/agy-conversations`) that inspects Antigravity CLI and Desktop conversation histories, token/cost estimates, context pressure, and tracked next steps, printing full copy-pasteable conversation UUIDs across wide, narrow, and `--compact` `list` layouts.
 - **Relationship graph & handoffs** across conversations (`handoff`, `branch`, `relates`, `blocks`, `spawned`, `supersedes`) with terminal, Graphviz DOT, and Mermaid output.
 - **AI digests & [`engineering-log`](https://github.com/redsash/skills-enzebot) integration** for cached session summaries, suggested next actions, distillation queuing, and closing open threads.
-- **Local-only Svelte 5 workbench UI** (`ui/`) served on `127.0.0.1` with project-grouped sessions, a 25/75 split inspector with full untruncated Markdown transcript rendering, next queue, interactive relationship graph, handoff modal, and automatic stale-bundle rebuilds on launch.
+- **Local-only Svelte 5 workbench UI** (`ui/`) served on `127.0.0.1` with project/status/priority-grouped sessions, a resizable split inspector with full untruncated Markdown transcript rendering, next queue, interactive Sugiyama-style relationship graph with persistent node/cluster dragging, handoff modal, and automatic stale-bundle rebuilds on launch.
 
 ## Requirements
 
@@ -58,7 +58,8 @@ Run `agy-conversations <command> --help` for full flags.
 
 ## Web Workbench UI
 
-- **25/75 split layout & project grouping** — Sessions default to grouping by project. Selecting a conversation switches the list into compact mode (25%) alongside a wide inspector (75%). Keyboard navigation (`j`/`k` and Up/Down) follows the visible grouped order.
+- **Resizable split layout & priority/project controls** — Sessions default to grouping by project and support filtering, sorting, and grouping by priority (`high`/`normal`/`low`), with sort and group preferences persisted in `localStorage`. Selecting a conversation switches the list into compact mode alongside a draggable split inspector whose per-tab widths persist in `localStorage` (double-click the splitter to reset). Keyboard navigation (`j`/`k` and Up/Down) follows the visible grouped order.
+- **Layered relationship graph & persistent layout** — The Graph view uses a deterministic Sugiyama-style layered layout per connected component packed into a 2D shelf, wraps linked components in draggable cluster frames, and groups unlinked sessions by project below. Node and cluster positions persist to the store via `PATCH /api/graph/layout` (with a `Reset layout` action), while pan, zoom, and filters persist in `localStorage`.
 - **Full Markdown chat turns** — Opening a conversation streams full untruncated user and assistant turns on demand from `transcript_full.jsonl` (keeping the overview metrics cache slim) and renders them with a zero-dependency HTML-escaping Markdown renderer ([`ui/src/lib/markdown.ts`](ui/src/lib/markdown.ts)) supporting fenced code blocks, tables, lists and task lists, blockquotes, safe `http`/`https`/`mailto` links, and `file://` path pills. `Show turns` controls appear both in the inspector header and inline, alongside a `Truncate` toggle persisted in `localStorage` for collapsing tall turn cards.
 - **Automatic stale-bundle rebuilds** — `agy-conversations ui` hashes UI config and source files (SHA-256 stored in `ui/dist/.build-hash`, with mtime fallback) and automatically runs `pnpm install --frozen-lockfile` and `pnpm build` when `ui/dist` is missing or stale. The check is skipped when `--no-build` or `AGY_CONVERSATIONS_UI_DIR` is set; if `pnpm` is unavailable or a rebuild fails, it falls back to serving an existing bundle with a warning.
 
